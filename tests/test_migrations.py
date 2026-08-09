@@ -25,7 +25,7 @@ class Cursor:
         elif sql.startswith("INSERT INTO whoop_schema_migrations"):
             assert params is not None
             self.conn.applied[params[0]] = params[1]
-        elif sql.lstrip().startswith("-- Baseline") or sql.lstrip().startswith("-- Additive"):
+        elif sql.lstrip().startswith(("-- Baseline", "-- Additive", "-- Correct")):
             self.conn.migrations_executed += 1
 
     def fetchone(self) -> tuple[str] | None:
@@ -53,15 +53,19 @@ class Connection:
 def test_migrations_are_versioned_and_idempotent() -> None:
     conn = Connection()
     init_schema(conn)  # type: ignore[arg-type]
-    assert sorted(conn.applied) == ["0001_legacy_baseline", "0002_p0_hardening"]
-    assert conn.migrations_executed == 2
+    assert sorted(conn.applied) == [
+        "0001_legacy_baseline",
+        "0002_p0_hardening",
+        "0003_fix_legacy_ingested_at",
+    ]
+    assert conn.migrations_executed == 3
     first_lock = next(i for i, sql in enumerate(conn.calls) if "pg_advisory_lock" in sql)
     bootstrap = next(i for i, sql in enumerate(conn.calls) if "CREATE TABLE IF NOT EXISTS" in sql)
     unlock = next(i for i, sql in enumerate(conn.calls) if "pg_advisory_unlock" in sql)
     assert first_lock < bootstrap < unlock
     assert not any("pg_advisory_xact_lock" in sql for sql in conn.calls)
     init_schema(conn)  # type: ignore[arg-type]
-    assert conn.migrations_executed == 2
+    assert conn.migrations_executed == 3
 
 
 def test_modified_applied_migration_is_rejected() -> None:

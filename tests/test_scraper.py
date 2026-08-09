@@ -10,6 +10,7 @@ class Cursor:
     def __init__(self, conn: "Connection") -> None:
         self.conn = conn
         self.rowcount = 1
+        self.result: tuple[str] | None = None
 
     def __enter__(self) -> "Cursor":
         return self
@@ -19,6 +20,16 @@ class Cursor:
 
     def execute(self, sql: str, params: Any = None) -> None:
         self.conn.calls.append((sql, params))
+        if "INSERT INTO whoop_sync_runs" in sql:
+            self.conn.run_status = "running"
+        elif sql.startswith("SELECT status"):
+            self.result = (self.conn.run_status,) if self.conn.run_status is not None else None
+        elif sql.startswith("UPDATE whoop_sync_runs") and self.conn.run_status == "running":
+            self.conn.run_status = "failed" if "status='failed'" in sql else params[0]
+            self.result = (self.conn.run_status,)
+
+    def fetchone(self) -> tuple[str] | None:
+        return self.result
 
     def fetchall(self) -> list[tuple[str]]:
         return self.conn.profile_rows
@@ -30,6 +41,7 @@ class Connection:
         self.calls: list[tuple[str, Any]] = []
         self.commits = 0
         self.rollbacks = 0
+        self.run_status: str | None = None
 
     def __enter__(self) -> "Connection":
         return self
@@ -136,6 +148,13 @@ def test_keyboard_interrupt_after_start_marks_run_failed(monkeypatch: pytest.Mon
     with pytest.raises(KeyboardInterrupt):
         scraper.scrape_all()
 
-    assert any("status='failed'" in sql for sql, _params in conn.calls)
+    sql_calls = [sql for sql, _params in conn.calls]
+    assert any("status='failed'" in sql for sql in sql_calls)
+    lock_index = next(i for i, sql in enumerate(sql_calls) if "pg_advisory_lock" in sql)
+    start_index = next(i for i, sql in enumerate(sql_calls) if "INSERT INTO whoop_sync_runs" in sql)
+    assert lock_index < start_index
+    assert any("pg_advisory_unlock" in sql for sql in sql_calls)
+    lock_params = next(params for sql, params in conn.calls if "pg_advisory_lock" in sql)
+    assert lock_params == (8_972_004_213,)
     assert scraper.client.closed
     assert scraper.auth.closed

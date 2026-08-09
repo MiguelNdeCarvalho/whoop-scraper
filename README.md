@@ -37,7 +37,9 @@ mise exec -- uv sync
 ### Docker
 
 ```bash
-docker pull ghcr.io/mischavandenburg/whoop-scraper:latest
+docker pull ghcr.io/miguelndecarvalho/whoop-scraper:latest
+docker run --rm ghcr.io/miguelndecarvalho/whoop-scraper:latest --version
+docker run --rm ghcr.io/miguelndecarvalho/whoop-scraper:latest scrape --days 7
 ```
 
 ## Configuration
@@ -67,24 +69,10 @@ Environment variables:
 2. Set redirect URI to `http://localhost:8080/callback`
 3. Copy your Client ID and Client Secret
 
-### Authorization
-
-```bash
-# Set credentials
-export WHOOP_CLIENT_ID='your-client-id'
-export WHOOP_CLIENT_SECRET='your-client-secret'
-
-# Run OAuth flow (opens browser)
-whoop-scraper auth
-
-# Check token status
-whoop-scraper auth --status
-
-# Test API connection
-whoop-scraper test-api
-```
-
 ### Database Setup
+
+Initialize PostgreSQL before authorization because OAuth tokens use the same
+canonical database backend as the scraper.
 
 ```bash
 # Print SQL schema
@@ -92,6 +80,23 @@ whoop-scraper init-db --print-sql
 
 # Apply every pending versioned migration (safe for a legacy database)
 whoop-scraper init-db
+```
+
+### Authorization
+
+```bash
+# Set credentials
+export WHOOP_CLIENT_ID='your-client-id'
+export WHOOP_CLIENT_SECRET='your-client-secret'
+
+# Run OAuth flow (opens browser) after init-db
+whoop-scraper auth
+
+# Check token status
+whoop-scraper auth --status
+
+# Test API connection
+whoop-scraper test-api
 ```
 
 `init-db` records migration versions and SHA-256 checksums in
@@ -164,7 +169,7 @@ spec:
         spec:
           containers:
           - name: whoop-scraper
-            image: ghcr.io/mischavandenburg/whoop-scraper:latest
+            image: ghcr.io/miguelndecarvalho/whoop-scraper:latest
             args: ["scrape", "--days", "7"]
             env:
             - name: WHOOP_CLIENT_ID
@@ -233,6 +238,8 @@ The scraper creates these tables:
 Every WHOOP data table stores the complete response object in `raw_payload`
 (JSONB). API `created_at`/`updated_at` are stored as `source_created_at` and
 `source_updated_at`; local `created_at`/`updated_at` remain ingestion metadata.
+Cycle, recovery, sleep, and workout corrections are accepted only when WHOOP's
+`updated_at` is strictly newer than the stored source timestamp.
 
 ## Development
 

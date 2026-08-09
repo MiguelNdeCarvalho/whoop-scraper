@@ -332,6 +332,14 @@ class DatabaseTokenStorage:
                 conn.commit()
 
 
+def create_token_storage() -> DatabaseTokenStorage:
+    """Create the canonical PostgreSQL token backend from application settings."""
+    settings = get_settings()
+    return DatabaseTokenStorage(
+        settings.database_url, encryption_key=settings.encryption_key or None
+    )
+
+
 class OAuthCallbackHandler(BaseHTTPRequestHandler):
     """HTTP handler to capture OAuth callback."""
 
@@ -382,12 +390,14 @@ class WhoopAuth:
         Args:
             client_id: Whoop OAuth client ID. Defaults to WHOOP_CLIENT_ID env var.
             client_secret: Whoop OAuth client secret. Defaults to WHOOP_CLIENT_SECRET env var.
-            token_storage: Token storage backend. Defaults to file storage.
+            token_storage: Explicit token backend. Defaults to canonical PostgreSQL storage.
         """
         settings = get_settings()
         self.client_id = client_id or settings.client_id
         self.client_secret = client_secret or settings.client_secret
-        self.storage: TokenStorageProtocol = token_storage or TokenStorage()
+        self.storage: TokenStorageProtocol = (
+            token_storage if token_storage is not None else create_token_storage()
+        )
         self._tokens: OAuthTokens | None = None
         self._http_client = http_client or httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0))
 

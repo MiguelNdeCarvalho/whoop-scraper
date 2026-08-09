@@ -43,11 +43,18 @@ class Cursor:
             raw = params["raw_payload"]
             assert isinstance(raw, Jsonb)
             state_key = (table, str(key))
-            if self.conn.rows.get(state_key) == raw.obj:
-                self.rowcount = 0
-            else:
-                self.conn.rows[state_key] = raw.obj
+            prior = self.conn.rows.get(state_key)
+            incoming_timestamp = params.get("updated_at")
+            if prior is None:
+                self.conn.rows[state_key] = (raw.obj, incoming_timestamp)
                 self.rowcount = 1
+            elif prior[0] == raw.obj:
+                self.rowcount = 0
+            elif prior[1] is None or incoming_timestamp > prior[1]:
+                self.conn.rows[state_key] = (raw.obj, incoming_timestamp)
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
         else:
             self.rowcount = 1
 
@@ -57,7 +64,7 @@ class Connection:
         self.calls: list[tuple[str, Any]] = []
         self.body: dict[str, tuple[Any, ...]] = {}
         self.body_rows = 0
-        self.rows: dict[tuple[str, str], Any] = {}
+        self.rows: dict[tuple[str, str], tuple[Any, Any]] = {}
         self.commits = 0
 
     def cursor(self) -> Cursor:
@@ -101,7 +108,23 @@ def test_missing_required_identity_is_rejected_before_sql() -> None:
     assert conn.calls == []
 
 
-def test_collection_upserts_report_insert_noop_and_correction() -> None:
+@pytest.mark.parametrize(
+    ("upsert", "record"),
+    [
+        (operations.upsert_cycles, {"id": "c", "user_id": "u", "start": "2024-01-01"}),
+        (operations.upsert_recovery, {"cycle_id": "c", "user_id": "u"}),
+        (operations.upsert_sleep, {"id": "s", "user_id": "u", "start": "2024-01-01"}),
+        (operations.upsert_workouts, {"id": "w", "user_id": "u", "start": "2024-01-01"}),
+    ],
+)
+def test_collection_upserts_require_source_updated_at(upsert: Any, record: dict[str, Any]) -> None:
+    conn = Connection()
+    with pytest.raises(ValueError, match="updated_at"):
+        upsert(conn, [record])
+    assert conn.calls == []
+
+
+def test_collection_upserts_only_accept_strictly_newer_corrections() -> None:
     cases = [
         (
             operations.upsert_cycles,
@@ -126,10 +149,50 @@ def test_collection_upserts_report_insert_noop_and_correction() -> None:
     ]
     for upsert, record, correction_field in cases:
         conn = Connection()
-        assert upsert(conn, [record]) == 1  # type: ignore[arg-type]
-        assert upsert(conn, [record]) == 0  # type: ignore[arg-type]
-        corrected = {**record, correction_field: "2024-01-02"}
-        assert upsert(conn, [corrected]) == 1  # type: ignore[arg-type]
+        current = {**record, "updated_at": "2024-01-02T00:00:00Z"}
+        assert upsert(conn, [current]) == 1  # type: ignore[arg-type]
+        assert upsert(conn, [current]) == 0  # type: ignore[arg-type]
+        assert (
+            upsert(  # type: ignore[arg-type]
+                conn,
+                [
+                    {
+                        **record,
+                        correction_field: "stale",
+                        "updated_at": "2024-01-01T00:00:00Z",
+                    }
+                ],
+            )
+            == 0
+        )
+        assert (
+            upsert(  # type: ignore[arg-type]
+                conn,
+                [
+                    {
+                        **record,
+                        correction_field: "equal",
+                        "updated_at": "2024-01-02T00:00:00Z",
+                    }
+                ],
+            )
+            == 0
+        )
+        assert (
+            upsert(  # type: ignore[arg-type]
+                conn,
+                [
+                    {
+                        **record,
+                        correction_field: "new",
+                        "updated_at": "2024-01-03T00:00:00Z",
+                    }
+                ],
+            )
+            == 1
+        )
+        sql = " ".join(call[0] for call in conn.calls)
+        assert "EXCLUDED.source_updated_at > target.source_updated_at" in sql
 
 
 def test_cycle_upsert_updates_all_fields_and_explicit_nulls() -> None:
@@ -141,7 +204,7 @@ def test_cycle_upsert_updates_all_fields_and_explicit_nulls() -> None:
         "end": None,
         "timezone_offset": None,
         "created_at": "2024-01-01T00:00:00Z",
-        "updated_at": None,
+        "updated_at": "2024-01-02T00:00:00Z",
         "score_state": "SCORED",
         "score": None,
     }
@@ -157,13 +220,24 @@ def test_cycle_upsert_updates_all_fields_and_explicit_nulls() -> None:
 def test_sleep_and_workout_include_documented_fields_and_zone_durations() -> None:
     conn = Connection()
     operations.upsert_sleep(  # type: ignore[arg-type]
-        conn, [{"id": "s", "user_id": "u", "cycle_id": "c", "start": "2024-01-01", "score": {}}]
+        conn,
+        [
+            {
+                "id": "s",
+                "user_id": "u",
+                "cycle_id": "c",
+                "start": "2024-01-01",
+                "updated_at": "2024-01-02T00:00:00Z",
+                "score": {},
+            }
+        ],
     )
     workout = {
         "id": "w",
         "user_id": "u",
         "start": "2024-01-01",
         "sport_name": "Running",
+        "updated_at": "2024-01-02T00:00:00Z",
         "score": {"zone_durations": {"zone_five_milli": 123}},
     }
     operations.upsert_workouts(conn, [workout])  # type: ignore[arg-type]
@@ -185,6 +259,7 @@ def test_workout_legacy_zone_duration_fallback() -> None:
                 "id": "w",
                 "user_id": "u",
                 "start": "2024-01-01",
+                "updated_at": "2024-01-02T00:00:00Z",
                 "score": {"zone_duration": {"zone_one_milli": 42}},
             }
         ],

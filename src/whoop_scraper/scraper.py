@@ -8,13 +8,14 @@ from typing import Any
 import psycopg
 
 from whoop_scraper.api_client import WhoopAPIClient, get_date_range
-from whoop_scraper.auth import DatabaseTokenStorage, WhoopAuth
+from whoop_scraper.auth import WhoopAuth
 from whoop_scraper.config import get_settings
 from whoop_scraper.db import operations as ops
 from whoop_scraper.db.sync_runs import fail_run, finish_run, start_run
 
 logger = logging.getLogger(__name__)
 Connection = psycopg.Connection[tuple[object, ...]]
+_SYNC_LOCK_ID = 8_972_004_213
 
 
 class WhoopScraper:
@@ -35,10 +36,7 @@ class WhoopScraper:
             self.start_date, self.end_date = get_date_range(days)
         self.days = days
         self.settings = get_settings()
-        storage = DatabaseTokenStorage(
-            self.settings.database_url, encryption_key=self.settings.encryption_key or None
-        )
-        self.auth = WhoopAuth(token_storage=storage)
+        self.auth = WhoopAuth()
         self.client = WhoopAPIClient(self.auth)
         self.stats: dict[str, Any] = {}
 
@@ -83,56 +81,73 @@ class WhoopScraper:
         raise ValueError("Body measurement requires a profile confirmed by the current sync")
 
     def scrape_all(self) -> dict[str, Any]:
-        """Scrape all endpoints; endpoint commits survive later endpoint failures."""
+        """Serialize and scrape all endpoints while preserving partial commits."""
         try:
             with psycopg.connect(self.settings.database_url) as conn:
-                run_id = start_run(conn, self.start_date, self.end_date)
+                lock_acquired = False
                 try:
-                    profile = self._endpoint(
-                        conn, "user_profile", self.client.get_user_profile, ops.upsert_user_profile
-                    )
-                    self._endpoint(
-                        conn,
-                        "body_measurement",
-                        self.client.get_body_measurement,
-                        lambda db, body: ops.upsert_body_measurement(
-                            db, body, self._profile_user_id(profile)
-                        ),
-                    )
-                    self._endpoint(
-                        conn,
-                        "cycles",
-                        lambda: self.client.get_cycles(self.start_date, self.end_date),
-                        ops.upsert_cycles,
-                    )
-                    self._endpoint(
-                        conn,
-                        "recovery",
-                        lambda: self.client.get_recovery(self.start_date, self.end_date),
-                        ops.upsert_recovery,
-                    )
-                    self._endpoint(
-                        conn,
-                        "sleep",
-                        lambda: self.client.get_sleep(self.start_date, self.end_date),
-                        ops.upsert_sleep,
-                    )
-                    self._endpoint(
-                        conn,
-                        "workouts",
-                        lambda: self.client.get_workouts(self.start_date, self.end_date),
-                        ops.upsert_workouts,
-                    )
-                    status = finish_run(conn, run_id, self.stats)
-                    return {"run_id": str(run_id), "status": status, "endpoints": self.stats}
-                except BaseException:
-                    conn.rollback()
+                    # This session lock must precede start_run and every fetch. Endpoint
+                    # commits do not release it, so profile/body snapshots are protected too.
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_lock(%s)", (_SYNC_LOCK_ID,))
+                        lock_acquired = True
+                    conn.commit()
+                    run_id = start_run(conn, self.start_date, self.end_date)
                     try:
-                        fail_run(conn, run_id, self.stats)
-                    except Exception:
+                        profile = self._endpoint(
+                            conn,
+                            "user_profile",
+                            self.client.get_user_profile,
+                            ops.upsert_user_profile,
+                        )
+                        self._endpoint(
+                            conn,
+                            "body_measurement",
+                            self.client.get_body_measurement,
+                            lambda db, body: ops.upsert_body_measurement(
+                                db, body, self._profile_user_id(profile)
+                            ),
+                        )
+                        self._endpoint(
+                            conn,
+                            "cycles",
+                            lambda: self.client.get_cycles(self.start_date, self.end_date),
+                            ops.upsert_cycles,
+                        )
+                        self._endpoint(
+                            conn,
+                            "recovery",
+                            lambda: self.client.get_recovery(self.start_date, self.end_date),
+                            ops.upsert_recovery,
+                        )
+                        self._endpoint(
+                            conn,
+                            "sleep",
+                            lambda: self.client.get_sleep(self.start_date, self.end_date),
+                            ops.upsert_sleep,
+                        )
+                        self._endpoint(
+                            conn,
+                            "workouts",
+                            lambda: self.client.get_workouts(self.start_date, self.end_date),
+                            ops.upsert_workouts,
+                        )
+                        status = finish_run(conn, run_id, self.stats)
+                        return {"run_id": str(run_id), "status": status, "endpoints": self.stats}
+                    except BaseException:
                         conn.rollback()
-                        logger.error("Failed to finalize interrupted sync run")
-                    raise
+                        try:
+                            fail_run(conn, run_id, self.stats)
+                        except Exception:
+                            conn.rollback()
+                            logger.error("Failed to finalize interrupted sync run")
+                        raise
+                finally:
+                    if lock_acquired:
+                        conn.rollback()
+                        with conn.cursor() as cur:
+                            cur.execute("SELECT pg_advisory_unlock(%s)", (_SYNC_LOCK_ID,))
+                        conn.commit()
         finally:
             self.client.close()
             self.auth.close()

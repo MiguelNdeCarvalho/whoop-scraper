@@ -111,7 +111,7 @@ def _validate_records(records: list[dict[str, Any]], *required: str) -> None:
 
 def upsert_cycles(conn: Connection, records: list[dict[str, Any]]) -> int:
     """Upsert complete cycle snapshots, including explicit null corrections."""
-    _validate_records(records, "id", "user_id", "start")
+    _validate_records(records, "id", "user_id", "start", "updated_at")
     changed = 0
     with conn.cursor() as cur:
         for record in records:
@@ -134,6 +134,8 @@ def upsert_cycles(conn: Connection, records: list[dict[str, Any]]) -> int:
                   score_max_heart_rate=EXCLUDED.score_max_heart_rate,raw_payload=EXCLUDED.raw_payload,
                   updated_at=NOW()
                 WHERE target.raw_payload IS DISTINCT FROM EXCLUDED.raw_payload
+                  AND (target.source_updated_at IS NULL
+                       OR EXCLUDED.source_updated_at > target.source_updated_at)
                 """,
                 {
                     "id": record["id"],
@@ -158,7 +160,7 @@ def upsert_cycles(conn: Connection, records: list[dict[str, Any]]) -> int:
 
 def upsert_recovery(conn: Connection, records: list[dict[str, Any]]) -> int:
     """Upsert complete recovery snapshots."""
-    _validate_records(records, "cycle_id", "user_id")
+    _validate_records(records, "cycle_id", "user_id", "updated_at")
     changed = 0
     with conn.cursor() as cur:
         for record in records:
@@ -183,6 +185,8 @@ def upsert_recovery(conn: Connection, records: list[dict[str, Any]]) -> int:
                   score_skin_temp_celsius=EXCLUDED.score_skin_temp_celsius,
                   raw_payload=EXCLUDED.raw_payload,updated_at=NOW()
                 WHERE target.raw_payload IS DISTINCT FROM EXCLUDED.raw_payload
+                  AND (target.source_updated_at IS NULL
+                       OR EXCLUDED.source_updated_at > target.source_updated_at)
                 """,
                 {
                     "cycle_id": record["cycle_id"],
@@ -206,7 +210,7 @@ def upsert_recovery(conn: Connection, records: list[dict[str, Any]]) -> int:
 
 def upsert_sleep(conn: Connection, records: list[dict[str, Any]]) -> int:
     """Upsert complete sleep snapshots."""
-    _validate_records(records, "id", "user_id", "start")
+    _validate_records(records, "id", "user_id", "start", "updated_at")
     changed = 0
     with conn.cursor() as cur:
         for record in records:
@@ -276,7 +280,9 @@ def upsert_sleep(conn: Connection, records: list[dict[str, Any]]) -> int:
             cur.execute(
                 f"""INSERT INTO whoop_sleep AS target ({columns}) VALUES ({values})
                 ON CONFLICT (id) DO UPDATE SET {updates},updated_at=NOW()
-                WHERE target.raw_payload IS DISTINCT FROM EXCLUDED.raw_payload""",
+                WHERE target.raw_payload IS DISTINCT FROM EXCLUDED.raw_payload
+                  AND (target.source_updated_at IS NULL
+                       OR EXCLUDED.source_updated_at > target.source_updated_at)""",
                 params,
             )
             changed += cur.rowcount
@@ -286,7 +292,7 @@ def upsert_sleep(conn: Connection, records: list[dict[str, Any]]) -> int:
 
 def upsert_workouts(conn: Connection, records: list[dict[str, Any]]) -> int:
     """Upsert complete workout snapshots."""
-    _validate_records(records, "id", "user_id", "start")
+    _validate_records(records, "id", "user_id", "start", "updated_at")
     changed = 0
     with conn.cursor() as cur:
         for record in records:
@@ -351,7 +357,9 @@ def upsert_workouts(conn: Connection, records: list[dict[str, Any]]) -> int:
             cur.execute(
                 f"""INSERT INTO whoop_workout AS target ({columns}) VALUES ({keys})
                 ON CONFLICT (id) DO UPDATE SET {updates},updated_at=NOW()
-                WHERE target.raw_payload IS DISTINCT FROM EXCLUDED.raw_payload""",
+                WHERE target.raw_payload IS DISTINCT FROM EXCLUDED.raw_payload
+                  AND (target.source_updated_at IS NULL
+                       OR EXCLUDED.source_updated_at > target.source_updated_at)""",
                 params,
             )
             changed += cur.rowcount

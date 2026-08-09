@@ -11,24 +11,58 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository_owner }}/whoop-scraper
+  IMAGE_NAME: miguelndecarvalho/whoop-scraper
 
 jobs:
   quality:
-    name: Ruff, mypy, pytest
+    name: Lock, quality, PostgreSQL tests, package, audit
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: whoop
+          POSTGRES_PASSWORD: whoop
+          POSTGRES_DB: whoop_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U whoop -d whoop_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      WHOOP_TEST_DATABASE_URL: postgresql://whoop:whoop@localhost:5432/whoop_test
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+      - run: uv lock --check
       - run: uv sync --locked --all-groups
       - run: uv run ruff check .
+      - run: uv run ruff format --check .
       - run: uv run mypy src/
       - run: uv run pytest
+      - name: Build and inspect wheel
+        run: |
+          rm -rf dist
+          uv build --wheel
+          uvx --from twine==6.2.0 twine check dist/*
+          unzip -l dist/*.whl | grep -q 'whoop_scraper/db/migrations/0001_legacy_baseline.sql'
+          unzip -l dist/*.whl | grep -q 'whoop_scraper/db/migrations/0002_p0_hardening.sql'
+          unzip -l dist/*.whl | grep -q 'whoop_scraper/db/migrations/0003_fix_legacy_ingested_at.sql'
+      - name: Audit locked project dependencies
+        run: |
+          requirements="$(mktemp)"
+          uv export --locked --all-groups --no-emit-project \
+            --format requirements-txt --output-file "$requirements"
+          uvx --from pip-audit==2.10.1 pip-audit \
+            --requirement "$requirements" \
+            --disable-pip --require-hashes --progress-spinner=off
 
   build:
-    name: Docker build (no publish)
+    name: Docker build and smoke tests (no publish)
     needs: quality
     runs-on: ubuntu-latest
     steps:
@@ -38,7 +72,10 @@ jobs:
         with:
           context: .
           push: false
+          load: true
           tags: whoop-scraper:ci
+      - run: docker run --rm whoop-scraper:ci --version
+      - run: docker run --rm whoop-scraper:ci scrape --help
 
   publish:
     name: Publish tagged release
