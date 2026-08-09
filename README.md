@@ -1,12 +1,12 @@
 # Whoop Scraper
 
-A Python application that scrapes health data from the Whoop API and stores it in PostgreSQL. Designed for containerized deployments with database-backed token storage and optional encryption.
+A Python application that collects WHOOP health data into PostgreSQL with versioned migrations, lossless raw payloads, idempotent upserts, and audited sync runs.
 
 ## Features
 
 - OAuth2 authentication with automatic token refresh
 - Database-backed token storage (persists across container restarts)
-- Optional Fernet encryption for tokens at rest
+- Fernet encryption for tokens at rest (mandatory in production)
 - Scrapes all Whoop API endpoints:
   - User profile and body measurements
   - Physiological cycles (strain data)
@@ -56,7 +56,8 @@ Environment variables:
 | `WHOOP_SCRAPE_DAYS` | No | Days of history to scrape (default: 7) |
 | `WHOOP_ACCESS_TOKEN` | No | Initial access token for bootstrap |
 | `WHOOP_REFRESH_TOKEN` | No | Initial refresh token for bootstrap |
-| `WHOOP_ENCRYPTION_KEY` | No | Fernet key for encrypting tokens in database |
+| `WHOOP_ENCRYPTION_KEY` | Production | Fernet key for encrypting tokens in database |
+| `WHOOP_ENVIRONMENT` | No | `local` (default) or `production`; production requires encryption |
 
 ## Usage
 
@@ -89,9 +90,16 @@ whoop-scraper test-api
 # Print SQL schema
 whoop-scraper init-db --print-sql
 
-# Initialize schema (requires DB connection)
+# Apply every pending versioned migration (safe for a legacy database)
 whoop-scraper init-db
 ```
+
+`init-db` records migration versions and SHA-256 checksums in
+`whoop_schema_migrations`. It upgrades the legacy schema in place and preserves
+existing rows, including old body measurements. Never edit an applied migration;
+add a forward migration instead. Back up PostgreSQL before an upgrade. Rollback
+of data migrations is by database restore followed by a corrected forward
+migration.
 
 ### Scraping
 
@@ -99,9 +107,18 @@ whoop-scraper init-db
 # Scrape last 7 days (default)
 whoop-scraper scrape
 
-# Scrape last 30 days
+# Scrape last 30 days (safe to repeat/backfill)
 whoop-scraper scrape --days 30
+
+# Explicit historical backfill
+whoop-scraper scrape --start-date 2024-01-01 --end-date 2024-12-31
 ```
+
+Each run is recorded in `whoop_sync_runs`. Endpoints commit independently so a
+later outage cannot discard already collected data. Exit code `0` means complete
+success, `2` means partial success, and `1` means complete/fatal failure. Body
+measurements are append-only and create a snapshot only when metrics or the raw
+payload change.
 
 ## Token Refresh Behavior
 
@@ -115,7 +132,7 @@ The scraper automatically handles token refresh:
 
 ## Token Security
 
-For production deployments, enable encryption for tokens stored in the database:
+Production (`WHOOP_ENVIRONMENT=production`) refuses to start without encryption for tokens stored in the database:
 
 ```bash
 # Generate a Fernet encryption key
@@ -192,17 +209,30 @@ For the first run in Kubernetes:
 4. After first successful refresh, tokens are stored in database
 5. Subsequent runs use database tokens (env vars only needed for bootstrap)
 
+## Daily operation and recovery
+
+Run `whoop-scraper scrape --days 7` daily (the overlap is intentionally
+idempotent) and alert on every non-zero exit code. Use PostgreSQL-native backups,
+for example `pg_dump -Fc`, retain and test them regularly, and restore with
+`pg_restore` into a clean database before running `whoop-scraper init-db`.
+Backfills use an explicit date interval as shown above.
+
 ## Database Schema
 
 The scraper creates these tables:
 
-- `whoop_oauth_tokens` - OAuth tokens (single row, encrypted)
+- `whoop_oauth_tokens` - OAuth tokens (single row; encrypted when `WHOOP_ENCRYPTION_KEY` is configured, as required in production)
 - `whoop_user_profile` - User profile information
-- `whoop_body_measurement` - Height, weight, max heart rate
+- `whoop_body_measurement` - Append-only changed body snapshots with local observation time
 - `whoop_cycle` - Daily physiological cycles with strain scores
 - `whoop_recovery` - Recovery scores, HRV, resting heart rate
 - `whoop_sleep` - Sleep sessions with stage breakdowns
 - `whoop_workout` - Workout activities with heart rate zones
+- `whoop_sync_runs` - Run status, requested interval, endpoint counts, and sanitized errors
+
+Every WHOOP data table stores the complete response object in `raw_payload`
+(JSONB). API `created_at`/`updated_at` are stored as `source_created_at` and
+`source_updated_at`; local `created_at`/`updated_at` remain ingestion metadata.
 
 ## Development
 

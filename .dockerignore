@@ -17,6 +17,7 @@ build/
 .env
 .env.*
 admin/
+.pi-subagents/
 
 # IDE and tools
 .devcontainer/

@@ -1,4 +1,5 @@
 admin/
+.pi-subagents/
 .venv/
 __pycache__/
 *.pyc

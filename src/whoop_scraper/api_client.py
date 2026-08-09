@@ -1,7 +1,11 @@
-"""Whoop API client for fetching health data."""
+"""Resilient WHOOP API client."""
 
 import logging
-from datetime import date, timedelta
+import math
+import time
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -9,170 +13,173 @@ import httpx
 from whoop_scraper.auth import WhoopAuth
 
 logger = logging.getLogger(__name__)
-
 BASE_URL = "https://api.prod.whoop.com/developer/v2"
 
 
+class WhoopProtocolError(RuntimeError):
+    """WHOOP returned a response that does not match its documented contract."""
+
+
+class WhoopAPIError(RuntimeError):
+    """A sanitized WHOOP request failure."""
+
+
 def get_date_range(days: int) -> tuple[str, str]:
-    """Get date range for API queries.
-
-    Args:
-        days: Number of days to go back
-
-    Returns:
-        Tuple of (start_date, end_date) in YYYY-MM-DD format
-    """
+    """Return an inclusive ISO date range ending today."""
+    if days < 0:
+        raise ValueError("days must not be negative")
     end_date = date.today()
-    start_date = end_date - timedelta(days=days)
-    return start_date.isoformat(), end_date.isoformat()
+    return (end_date - timedelta(days=days)).isoformat(), end_date.isoformat()
 
 
 class WhoopAPIClient:
-    """Client for Whoop API v1."""
+    """Reusable, bounded client for WHOOP API v2."""
 
-    def __init__(self, auth: WhoopAuth) -> None:
-        """Initialize API client.
-
-        Args:
-            auth: WhoopAuth instance for token management
-        """
+    def __init__(
+        self,
+        auth: WhoopAuth,
+        client: httpx.Client | None = None,
+        *,
+        max_attempts: int = 4,
+        max_pages: int = 1000,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.auth = auth
+        self._client = client or httpx.Client(
+            base_url=BASE_URL,
+            timeout=httpx.Timeout(30.0, connect=10.0, pool=10.0),
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+        )
+        if max_attempts < 1 or max_pages < 1:
+            raise ValueError("retry and pagination limits must be positive")
+        self.max_attempts = max_attempts
+        self.max_pages = max_pages
+        self._sleep = sleep
+
+    def close(self) -> None:
+        """Close pooled HTTP connections."""
+        self._client.close()
+
+    def __enter__(self) -> "WhoopAPIClient":
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
 
     def _get_headers(self) -> dict[str, str]:
-        """Get request headers with valid access token."""
-        token = self.auth.get_valid_token()
         return {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.auth.get_valid_token()}",
+            "Accept": "application/json",
         }
 
+    @staticmethod
+    def _nonnegative_seconds(value: str) -> float | None:
+        try:
+            seconds = float(value)
+        except ValueError:
+            return None
+        if not math.isfinite(seconds):
+            return None
+        return seconds if seconds > 0 else 0.0
+
+    @classmethod
+    def _retry_delay(cls, response: httpx.Response | None, attempt: int) -> float:
+        if response is not None:
+            # Retry-After is accepted defensively when present. WHOOP's
+            # documented X-RateLimit-Reset value is seconds until reset.
+            retry_after = response.headers.get("Retry-After")
+            if retry_after:
+                seconds = cls._nonnegative_seconds(retry_after)
+                if seconds is not None:
+                    return seconds
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=UTC)
+                    seconds = float((retry_at - datetime.now(UTC)).total_seconds())
+                    if math.isfinite(seconds):
+                        return seconds if seconds > 0 else 0.0
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            reset = response.headers.get("X-RateLimit-Reset")
+            if reset:
+                seconds = cls._nonnegative_seconds(reset)
+                if seconds is not None:
+                    return seconds
+        delay = 2.0 ** (attempt - 1)
+        return delay if delay < 30.0 else 30.0
+
     def _get(self, endpoint: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Make authenticated GET request.
+        response: httpx.Response | None = None
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                response = self._client.get(endpoint, headers=self._get_headers(), params=params)
+            except httpx.TransportError as exc:
+                if attempt == self.max_attempts:
+                    raise WhoopAPIError("WHOOP transport request failed after retries") from exc
+                self._sleep(self._retry_delay(None, attempt))
+                continue
+            if response.status_code not in {408, 429} and response.status_code < 500:
+                break
+            if attempt == self.max_attempts:
+                raise WhoopAPIError(
+                    f"WHOOP request failed after retries (status {response.status_code})"
+                )
+            self._sleep(self._retry_delay(response, attempt))
+        assert response is not None
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise WhoopAPIError(f"WHOOP request rejected (status {response.status_code})") from exc
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise WhoopProtocolError("WHOOP response was not valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise WhoopProtocolError("WHOOP response must be a JSON object")
+        return payload
 
-        Args:
-            endpoint: API endpoint (without base URL)
-            params: Query parameters
-
-        Returns:
-            JSON response data
-        """
-        url = f"{BASE_URL}{endpoint}"
-        response = httpx.get(url, headers=self._get_headers(), params=params)
-        response.raise_for_status()
-        return response.json()
-
-    def _get_paginated(
-        self,
-        endpoint: str,
-        start_date: str,
-        end_date: str,
-    ) -> list[dict[str, Any]]:
-        """Fetch all pages of a paginated endpoint.
-
-        Args:
-            endpoint: API endpoint
-            start_date: Start date (YYYY-MM-DD)
-            end_date: End date (YYYY-MM-DD)
-
-        Returns:
-            List of all records from all pages
-        """
-        all_records: list[dict[str, Any]] = []
+    def _get_paginated(self, endpoint: str, start_date: str, end_date: str) -> list[dict[str, Any]]:
+        records_out: list[dict[str, Any]] = []
         next_token: str | None = None
-
-        while True:
+        seen_tokens: set[str] = set()
+        for _page in range(self.max_pages):
             params: dict[str, Any] = {
                 "start": f"{start_date}T00:00:00.000Z",
                 "end": f"{end_date}T23:59:59.999Z",
             }
-            if next_token:
+            if next_token is not None:
                 params["nextToken"] = next_token
-
             data = self._get(endpoint, params)
-            records = data.get("records", [])
-            all_records.extend(records)
+            records = data.get("records")
+            if not isinstance(records, list) or not all(isinstance(item, dict) for item in records):
+                raise WhoopProtocolError("WHOOP paginated response has invalid records")
+            records_out.extend(records)
+            token = data.get("next_token")
+            if token is None or token == "":
+                return records_out
+            if not isinstance(token, str):
+                raise WhoopProtocolError("WHOOP pagination token must be a string or null")
+            if token in seen_tokens:
+                raise WhoopProtocolError("WHOOP pagination token repeated")
+            seen_tokens.add(token)
+            next_token = token
+        raise WhoopProtocolError("WHOOP pagination exceeded maximum pages")
 
-            next_token = data.get("next_token")
-            if not next_token:
-                break
-
-        return all_records
-
-    # User endpoints
     def get_user_profile(self) -> dict[str, Any]:
-        """Get user profile information."""
-        logger.info("Fetching user profile")
-        data = self._get("/user/profile/basic")
-        logger.info("Successfully fetched user profile")
-        return data
+        return self._get("/user/profile/basic")
 
     def get_body_measurement(self) -> dict[str, Any]:
-        """Get user body measurement data."""
-        logger.info("Fetching body measurement")
-        data = self._get("/user/measurement/body")
-        logger.info("Successfully fetched body measurement")
-        return data
+        return self._get("/user/measurement/body")
 
-    # Cycle endpoints
     def get_cycles(self, start_date: str, end_date: str) -> list[dict[str, Any]]:
-        """Get physiological cycles.
+        return self._get_paginated("/cycle", start_date, end_date)
 
-        Args:
-            start_date: Start date (YYYY-MM-DD)
-            end_date: End date (YYYY-MM-DD)
-
-        Returns:
-            List of cycle records
-        """
-        logger.info("Fetching cycles from %s to %s", start_date, end_date)
-        records = self._get_paginated("/cycle", start_date, end_date)
-        logger.info("Successfully fetched %d cycle records", len(records))
-        return records
-
-    # Recovery endpoints
     def get_recovery(self, start_date: str, end_date: str) -> list[dict[str, Any]]:
-        """Get recovery data.
+        return self._get_paginated("/recovery", start_date, end_date)
 
-        Args:
-            start_date: Start date (YYYY-MM-DD)
-            end_date: End date (YYYY-MM-DD)
-
-        Returns:
-            List of recovery records
-        """
-        logger.info("Fetching recovery from %s to %s", start_date, end_date)
-        records = self._get_paginated("/recovery", start_date, end_date)
-        logger.info("Successfully fetched %d recovery records", len(records))
-        return records
-
-    # Sleep endpoints
     def get_sleep(self, start_date: str, end_date: str) -> list[dict[str, Any]]:
-        """Get sleep data.
+        return self._get_paginated("/activity/sleep", start_date, end_date)
 
-        Args:
-            start_date: Start date (YYYY-MM-DD)
-            end_date: End date (YYYY-MM-DD)
-
-        Returns:
-            List of sleep records
-        """
-        logger.info("Fetching sleep from %s to %s", start_date, end_date)
-        records = self._get_paginated("/activity/sleep", start_date, end_date)
-        logger.info("Successfully fetched %d sleep records", len(records))
-        return records
-
-    # Workout endpoints
     def get_workouts(self, start_date: str, end_date: str) -> list[dict[str, Any]]:
-        """Get workout data.
-
-        Args:
-            start_date: Start date (YYYY-MM-DD)
-            end_date: End date (YYYY-MM-DD)
-
-        Returns:
-            List of workout records
-        """
-        logger.info("Fetching workouts from %s to %s", start_date, end_date)
-        records = self._get_paginated("/activity/workout", start_date, end_date)
-        logger.info("Successfully fetched %d workout records", len(records))
-        return records
+        return self._get_paginated("/activity/workout", start_date, end_date)
