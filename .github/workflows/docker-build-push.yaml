@@ -145,6 +145,7 @@ jobs:
           trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$state" "$cron"' EXIT
           chmod 0777 "$state"
           printf '%s\n' '* * * * * * * /scheduler-probe.sh' > "$cron"
+          chmod 0644 "$cron"
           docker run --rm --entrypoint /usr/local/bin/supercronic \
             -v "$cron:/probe.cron:ro" whoop-scraper:ci -test /probe.cron
           docker run -d --name "$name" \
