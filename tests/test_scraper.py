@@ -1,8 +1,10 @@
+import signal
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from whoop_scraper import _exit_on_sigterm
 from whoop_scraper.scraper import WhoopScraper
 
 
@@ -119,7 +121,10 @@ def test_body_is_not_persisted_when_current_profile_endpoint_fails() -> None:
     assert conn.calls == []
 
 
-def test_keyboard_interrupt_after_start_marks_run_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt(), SystemExit(143)])
+def test_base_exception_after_start_marks_run_failed_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, interruption: BaseException
+) -> None:
     conn = Connection()
     scraper = bare_scraper()
     scraper.start_date = "2024-01-01"
@@ -130,7 +135,7 @@ def test_keyboard_interrupt_after_start_marks_run_failed(monkeypatch: pytest.Mon
         closed = False
 
         def get_user_profile(self) -> dict[str, Any]:
-            raise KeyboardInterrupt
+            raise interruption
 
         def close(self) -> None:
             self.closed = True
@@ -145,8 +150,10 @@ def test_keyboard_interrupt_after_start_marks_run_failed(monkeypatch: pytest.Mon
     scraper.auth = Auth()  # type: ignore[assignment]
     monkeypatch.setattr("whoop_scraper.scraper.psycopg.connect", lambda _url: conn)
 
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(type(interruption)) as caught:
         scraper.scrape_all()
+    if isinstance(interruption, SystemExit):
+        assert caught.value.code == 143
 
     sql_calls = [sql for sql, _params in conn.calls]
     assert any("status='failed'" in sql for sql in sql_calls)
@@ -158,3 +165,20 @@ def test_keyboard_interrupt_after_start_marks_run_failed(monkeypatch: pytest.Mon
     assert lock_params == (8_972_004_213,)
     assert scraper.client.closed
     assert scraper.auth.closed
+
+
+def test_sigterm_handler_exits_143_and_is_restored(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[signal.Signals, Any]] = []
+    previous = object()
+
+    def fake_signal(signum: signal.Signals, handler: Any) -> Any:
+        calls.append((signum, handler))
+        return previous
+
+    monkeypatch.setattr(signal, "signal", fake_signal)
+    with pytest.raises(SystemExit) as caught, _exit_on_sigterm():
+        calls[0][1](signal.SIGTERM, None)
+
+    assert caught.value.code == 143
+    assert calls[0][0] == signal.SIGTERM
+    assert calls[-1] == (signal.SIGTERM, previous)

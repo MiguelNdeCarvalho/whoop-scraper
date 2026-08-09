@@ -74,8 +74,131 @@ jobs:
           push: false
           load: true
           tags: whoop-scraper:ci
-      - run: docker run --rm whoop-scraper:ci --version
-      - run: docker run --rm whoop-scraper:ci scrape --help
+      - name: One-shot CLI smoke tests
+        run: |
+          docker run --rm whoop-scraper:ci --version
+          docker run --rm whoop-scraper:ci scrape --help
+      - name: Scheduler configuration smoke tests
+        run: |
+          docker run --rm \
+            -e WHOOP_CRON_SCHEDULE='0 6 * * *' \
+            -e WHOOP_TIMEZONE='Europe/Lisbon' \
+            whoop-scraper:ci schedule --check
+          if docker run --rm whoop-scraper:ci schedule --check; then exit 1; fi
+          if docker run --rm \
+            -e WHOOP_CRON_SCHEDULE='0 6 * * * extra' \
+            whoop-scraper:ci schedule --check; then exit 1; fi
+          for schedule in '@daily sh -c whoami #' 'FOO=bar x x x x' '# * * * *' '0 6 * * *;whoami'; do
+            if docker run --rm \
+              -e "WHOOP_CRON_SCHEDULE=$schedule" \
+              whoop-scraper:ci schedule --check; then exit 1; fi
+          done
+          if docker run --rm \
+            -e WHOOP_CRON_SCHEDULE='0 6 * * *' \
+            -e WHOOP_TIMEZONE='Europe/Not-A-Place' \
+            whoop-scraper:ci schedule --check; then exit 1; fi
+          if docker run --rm \
+            -e $'WHOOP_CRON_SCHEDULE=0 6 * * *\nwhoami' \
+            whoop-scraper:ci schedule --check; then exit 1; fi
+      - name: Tini, CLI supervisor, and Supercronic start and stop cleanly
+        run: |
+          name=whoop-scraper-scheduler-ci
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" \
+            -e WHOOP_CRON_SCHEDULE='0 0 1 1 *' \
+            -e WHOOP_TIMEZONE='Europe/Lisbon' \
+            whoop-scraper:ci schedule
+          ready=false
+          for _attempt in $(seq 1 30); do
+            if test "$(docker inspect --format '{{.State.Running}}' "$name")" = true && \
+              docker exec "$name" sh -eu -c '
+                cli_pid=""
+                for pid in $(cat /proc/1/task/1/children); do
+                  case "$(tr "\000" " " < "/proc/$pid/cmdline")" in
+                    *whoop-scraper*schedule*) cli_pid="$pid"; break ;;
+                  esac
+                done
+                test -n "$cli_pid"
+                found_supercronic=false
+                for pid in $(cat "/proc/$cli_pid/task/$cli_pid/children"); do
+                  if test "$(cat "/proc/$pid/comm")" = supercronic; then
+                    found_supercronic=true
+                  fi
+                done
+                test "$found_supercronic" = true
+              ' && docker logs "$name" 2>&1 | grep -q 'read crontab:'; then
+              ready=true
+              break
+            fi
+            sleep 0.5
+          done
+          test "$ready" = true
+          test "$(docker exec "$name" cat /proc/1/comm)" = tini
+          docker logs "$name" 2>&1 | grep -q 'read crontab:'
+          timeout 15 docker stop --timeout 10 "$name"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$name")" = 0
+      - name: Image scheduler prevents overlap and terminates an active job
+        run: |
+          name=whoop-scraper-probe-ci
+          state="$(mktemp -d)"
+          cron="$(mktemp)"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$state" "$cron"' EXIT
+          chmod 0777 "$state"
+          printf '%s\n' '* * * * * * * /scheduler-probe.sh' > "$cron"
+          chmod 0644 "$cron"
+          docker run --rm --entrypoint /usr/local/bin/supercronic \
+            -v "$cron:/probe.cron:ro" whoop-scraper:ci -test /probe.cron
+          docker run -d --name "$name" \
+            --entrypoint /sbin/tini \
+            -e PROBE_STATE=/probe-state \
+            -v "$state:/probe-state" \
+            -v "$cron:/probe.cron:ro" \
+            -v "$PWD/tests/docker/scheduler-probe.sh:/scheduler-probe.sh:ro" \
+            whoop-scraper:ci -g -- /app/.venv/bin/python -c \
+            'from whoop_scraper.scheduler import supervise_crontab; raise SystemExit(supervise_crontab("/probe.cron", "UTC"))'
+          active=false
+          for _attempt in $(seq 1 40); do
+            starts="$(find "$state" -maxdepth 1 -name 'start-*' | wc -l)"
+            if test "$starts" -ge 2 && test -d "$state/active"; then
+              active=true
+              break
+            fi
+            sleep 0.5
+          done
+          test "$active" = true
+          test ! -e "$state/overlap"
+          docker logs "$name" 2>&1 | grep -q 'probe-start'
+          docker logs "$name" 2>&1 | grep -q 'read crontab:'
+          timeout 15 docker stop --timeout 10 "$name"
+          test -e "$state/term"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$name")" = 0
+      - name: Validate Unraid Compose example
+        run: |
+          env_file="$(mktemp)"
+          trap 'rm -f "$env_file" /tmp/compose-config.json' EXIT
+          cp unraid.env.example "$env_file"
+          cat >> "$env_file" <<'EOF'
+          WHOOP_IMAGE='whoop-scraper:ci'
+          WHOOP_DB_PASSWORD='dummy$ # value'
+          WHOOP_CLIENT_ID='client$ # value'
+          WHOOP_CLIENT_SECRET='secret$ # value'
+          WHOOP_ENCRYPTION_KEY='key$ # value'
+          EOF
+          docker compose --env-file "$env_file" \
+            -f compose.unraid.yaml config --format json >/tmp/compose-config.json
+          jq -e '
+            .services["whoop-scraper"] as $service |
+            $service.command == ["schedule"] and
+            $service.environment.WHOOP_CRON_SCHEDULE == "0 6 * * *" and
+            $service.environment.WHOOP_TIMEZONE == "Europe/Lisbon" and
+            $service.environment.WHOOP_DB_PASSWORD == "dummy$$ # value" and
+            $service.restart == "unless-stopped" and
+            $service.stop_grace_period == "30m0s"
+          ' /tmp/compose-config.json
+          rendered_password="$(docker compose --env-file "$env_file" \
+            -f compose.unraid.yaml run --rm --no-deps --entrypoint /usr/bin/env \
+            whoop-scraper | grep '^WHOOP_DB_PASSWORD=')"
+          test "$rendered_password" = 'WHOOP_DB_PASSWORD=dummy$ # value'
 
   publish:
     name: Publish tagged release
