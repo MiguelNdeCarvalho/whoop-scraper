@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import Literal, Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from psycopg.conninfo import make_conninfo
 from pydantic import model_validator
@@ -29,6 +30,8 @@ class Settings(BaseSettings):
     encryption_key: str = ""
     environment: Literal["local", "production"] = "local"
     scrape_days: int = 7
+    cron_schedule: str = ""
+    timezone: str = "UTC"
 
     model_config = SettingsConfigDict(
         env_prefix="WHOOP_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
@@ -44,6 +47,10 @@ class Settings(BaseSettings):
             raise ValueError("WHOOP_SCRAPE_DAYS must not be negative")
         if not 1 <= self.db_port <= 65535:
             raise ValueError("WHOOP_DB_PORT is invalid")
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("WHOOP_TIMEZONE must be a valid IANA timezone") from exc
         return self
 
     @property

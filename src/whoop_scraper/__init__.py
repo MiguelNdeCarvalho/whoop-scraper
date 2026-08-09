@@ -2,7 +2,12 @@
 
 import argparse
 import logging
+import signal
+import subprocess
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
+from types import FrameType
 
 import httpx
 import psycopg
@@ -134,6 +139,44 @@ def cmd_test_api(args: argparse.Namespace) -> int:
         auth.close()
 
 
+def cmd_schedule(args: argparse.Namespace) -> int:
+    """Validate configuration and start the persistent scheduler."""
+    from whoop_scraper.scheduler import run_scheduler
+
+    try:
+        settings = get_settings()
+        if not settings.cron_schedule:
+            raise ValueError("WHOOP_CRON_SCHEDULE is required for the schedule command")
+        return run_scheduler(
+            settings.cron_schedule,
+            settings.timezone,
+            check=args.check,
+        )
+    except subprocess.CalledProcessError as exc:
+        logger.error("Scheduler configuration was rejected (exit code %d)", exc.returncode)
+        return 1
+    except ValueError:
+        logger.error("Scheduler configuration is invalid")
+        return 1
+    except OSError as exc:
+        logger.error("Scheduler startup failed (%s)", type(exc).__name__)
+        return 1
+
+
+@contextmanager
+def _exit_on_sigterm() -> Generator[None, None, None]:
+    """Turn container termination into a cleanup-safe, traceback-free exit."""
+
+    def terminate(signum: int, _frame: FrameType | None) -> None:
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def cmd_scrape(args: argparse.Namespace) -> int:
     """Run the scraper."""
     from whoop_scraper.scraper import WhoopScraper
@@ -141,31 +184,32 @@ def cmd_scrape(args: argparse.Namespace) -> int:
     settings = get_settings()
     days = args.days if args.days is not None else settings.scrape_days
 
-    try:
-        scraper = WhoopScraper(
-            days=days,
-            start_date=args.start_date,
-            end_date=args.end_date,
-        )
-        result = scraper.scrape_all()
-        endpoints = result["endpoints"]
-        status = result["status"]
+    with _exit_on_sigterm():
+        try:
+            scraper = WhoopScraper(
+                days=days,
+                start_date=args.start_date,
+                end_date=args.end_date,
+            )
+            result = scraper.scrape_all()
+            endpoints = result["endpoints"]
+            status = result["status"]
 
-        print(f"\nScrape {status} ({scraper.start_date} to {scraper.end_date})")
-        print(f"Run ID: {result['run_id']}")
-        total_records = 0
-        for endpoint, endpoint_result in endpoints.items():
-            if endpoint_result.get("success"):
-                count = int(endpoint_result.get("records", 0))
-                total_records += count
-                print(f"  {endpoint}: {count} records")
-            else:
-                print(f"  {endpoint}: FAILED")
-        print(f"Total: {total_records} records")
-        return 0 if status == "success" else (2 if status == "partial" else 1)
-    except Exception:
-        logger.error("Scrape failed")
-        return 1
+            print(f"\nScrape {status} ({scraper.start_date} to {scraper.end_date})")
+            print(f"Run ID: {result['run_id']}")
+            total_records = 0
+            for endpoint, endpoint_result in endpoints.items():
+                if endpoint_result.get("success"):
+                    count = int(endpoint_result.get("records", 0))
+                    total_records += count
+                    print(f"  {endpoint}: {count} records")
+                else:
+                    print(f"  {endpoint}: FAILED")
+            print(f"Total: {total_records} records")
+            return 0 if status == "success" else (2 if status == "partial" else 1)
+        except Exception:
+            logger.error("Scrape failed")
+            return 1
 
 
 def main() -> None:
@@ -232,6 +276,17 @@ def main() -> None:
         help="End date (YYYY-MM-DD) - overrides --days",
     )
     scrape_parser.set_defaults(func=cmd_scrape)
+
+    # schedule command (explicit opt-in; an environment variable alone never selects it)
+    schedule_parser = subparsers.add_parser(
+        "schedule", help="Run scrapes persistently using WHOOP_CRON_SCHEDULE"
+    )
+    schedule_parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Validate scheduler configuration and exit without starting the daemon",
+    )
+    schedule_parser.set_defaults(func=cmd_schedule)
 
     args = parser.parse_args()
 

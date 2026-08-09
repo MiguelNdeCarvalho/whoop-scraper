@@ -1,0 +1,21 @@
+services:
+  whoop-scraper:
+    image: ${WHOOP_IMAGE:-ghcr.io/miguelndecarvalho/whoop-scraper:latest}
+    command: ["schedule"]
+    restart: unless-stopped
+    stop_grace_period: ${WHOOP_STOP_GRACE_PERIOD:-30m}
+    environment:
+      WHOOP_CRON_SCHEDULE: "${WHOOP_CRON_SCHEDULE:-0 6 * * *}"
+      WHOOP_TIMEZONE: "${WHOOP_TIMEZONE:-Europe/Lisbon}"
+      WHOOP_SCRAPE_DAYS: "${WHOOP_SCRAPE_DAYS:-7}"
+      WHOOP_ENVIRONMENT: "${WHOOP_ENVIRONMENT:-production}"
+      WHOOP_DB_HOST: "${WHOOP_DB_HOST:?WHOOP_DB_HOST is required}"
+      WHOOP_DB_PORT: "${WHOOP_DB_PORT:-5432}"
+      WHOOP_DB_NAME: "${WHOOP_DB_NAME:?WHOOP_DB_NAME is required}"
+      WHOOP_DB_USER: "${WHOOP_DB_USER:?WHOOP_DB_USER is required}"
+      WHOOP_DB_PASSWORD: "${WHOOP_DB_PASSWORD:?WHOOP_DB_PASSWORD is required}"
+      WHOOP_CLIENT_ID: "${WHOOP_CLIENT_ID:?WHOOP_CLIENT_ID is required}"
+      WHOOP_CLIENT_SECRET: "${WHOOP_CLIENT_SECRET:?WHOOP_CLIENT_SECRET is required}"
+      WHOOP_ENCRYPTION_KEY: "${WHOOP_ENCRYPTION_KEY:?WHOOP_ENCRYPTION_KEY is required}"
+      WHOOP_ACCESS_TOKEN: "${WHOOP_ACCESS_TOKEN:-}"
+      WHOOP_REFRESH_TOKEN: "${WHOOP_REFRESH_TOKEN:-}"

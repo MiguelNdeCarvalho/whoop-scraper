@@ -15,6 +15,7 @@ A Python application that collects WHOOP health data into PostgreSQL with versio
   - Workouts
 - Stores data in PostgreSQL with upsert support
 - CLI interface for authorization and scraping
+- Optional persistent Supercronic scheduler for Docker and Unraid
 - Kubernetes CronJob ready
 
 ## Installation
@@ -42,6 +43,11 @@ docker run --rm ghcr.io/miguelndecarvalho/whoop-scraper:latest --version
 docker run --rm ghcr.io/miguelndecarvalho/whoop-scraper:latest scrape --days 7
 ```
 
+The image remains a one-shot CLI by default. Tini is PID 1 and reaps child
+processes in every mode, while the CLI command and exit behavior stay unchanged.
+Setting a cron environment variable alone does not change its mode; persistent
+operation requires the explicit `schedule` command.
+
 ## Configuration
 
 Environment variables:
@@ -56,6 +62,8 @@ Environment variables:
 | `WHOOP_DB_USER` | Yes | Database user |
 | `WHOOP_DB_PASSWORD` | Yes | Database password |
 | `WHOOP_SCRAPE_DAYS` | No | Days of history to scrape (default: 7) |
+| `WHOOP_CRON_SCHEDULE` | Scheduler | Five-field cron expression; required only by `schedule` |
+| `WHOOP_TIMEZONE` | No | IANA timezone for the scheduler (default: `UTC`) |
 | `WHOOP_ACCESS_TOKEN` | No | Initial access token for bootstrap |
 | `WHOOP_REFRESH_TOKEN` | No | Initial refresh token for bootstrap |
 | `WHOOP_ENCRYPTION_KEY` | Production | Fernet key for encrypting tokens in database |
@@ -124,6 +132,68 @@ later outage cannot discard already collected data. Exit code `0` means complete
 success, `2` means partial success, and `1` means complete/fatal failure. Body
 measurements are append-only and create a snapshot only when metrics or the raw
 payload change.
+
+### Persistent scheduling
+
+Start the scheduler explicitly and quote the five-field cron expression:
+
+```bash
+docker run --name whoop-scraper --restart unless-stopped \
+  -e WHOOP_CRON_SCHEDULE='0 6 * * *' \
+  -e WHOOP_TIMEZONE='Europe/Lisbon' \
+  --env-file /mnt/user/appdata/whoop-scraper/whoop.env \
+  ghcr.io/miguelndecarvalho/whoop-scraper:latest schedule
+```
+
+Validate configuration without starting the daemon with `schedule --check`.
+`WHOOP_TIMEZONE` must be an IANA name such as `UTC` or `Europe/Lisbon`. Cron is
+interpreted in that local timezone; daylight-saving transitions can skip or
+repeat local wall-clock times, so use `UTC` where that distinction is unwanted.
+
+The generated crontab always contains exactly one fixed `whoop-scraper scrape`
+job. Supercronic's default waits for that job to finish before starting it again
+(the image does not enable `-overlapping`). The PostgreSQL session advisory lock
+remains the cross-container concurrency defence for manual runs or replicas.
+Scheduler and scraper stdout/stderr are not redirected, and are available with:
+
+```bash
+docker logs -f whoop-scraper
+```
+
+Tini runs as PID 1. In scheduler mode, the Python CLI supervises Supercronic;
+on `SIGTERM` it signals Supercronic first to stop new jobs, then forwards the
+signal to every current descendant, including an active scrape even though
+Supercronic places jobs in separate process groups. The scraper converts
+`SIGTERM` to exit status `143`, marks an already-started audit run failed, closes
+its clients, and releases the PostgreSQL advisory lock before exiting. Configure
+a stop grace period long enough for that cleanup; Docker sends an uncatchable
+kill if the grace period expires.
+
+## Unraid / Docker Compose
+
+Copy `unraid.env.example` to a private Unraid appdata path, fill the external
+PostgreSQL, OAuth, and encryption values, then deploy the supplied compose file:
+
+```bash
+cp unraid.env.example /mnt/user/appdata/whoop-scraper/whoop.env
+docker compose --env-file /mnt/user/appdata/whoop-scraper/whoop.env \
+  -f compose.unraid.yaml up -d
+```
+
+The example selects `command: ["schedule"]`, defaults to `Europe/Lisbon`, uses
+`restart: unless-stopped`, and allows 30 minutes for termination cleanup. Compose
+fails fast when required database, OAuth, or encryption values are empty. It does
+not deploy PostgreSQL or contain real secrets. Keep the populated env file
+outside the repository and restrict its permissions.
+
+For a safe manual one-shot/backfill using the same configuration, override the
+service command. This creates a separate temporary container; the database lock
+serializes it against a scheduled scrape:
+
+```bash
+docker compose --env-file /mnt/user/appdata/whoop-scraper/whoop.env \
+  -f compose.unraid.yaml run --rm whoop-scraper scrape --days 30
+```
 
 ## Token Refresh Behavior
 
@@ -216,8 +286,10 @@ For the first run in Kubernetes:
 
 ## Daily operation and recovery
 
-Run `whoop-scraper scrape --days 7` daily (the overlap is intentionally
-idempotent) and alert on every non-zero exit code. Use PostgreSQL-native backups,
+Run `whoop-scraper scrape --days 7` daily in one-shot deployments, or use the
+explicit scheduler mode above. The history overlap is intentionally idempotent;
+alert on every non-zero one-shot exit code and monitor `docker logs` plus
+`whoop_sync_runs` for scheduled runs. Use PostgreSQL-native backups,
 for example `pg_dump -Fc`, retain and test them regularly, and restore with
 `pg_restore` into a clean database before running `whoop-scraper init-db`.
 Backfills use an explicit date interval as shown above.
