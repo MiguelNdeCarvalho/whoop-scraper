@@ -28,4 +28,5 @@ COPY --from=builder --chown=app:app /app/.venv /app/.venv
 
 USER app
 
-CMD ["/app/.venv/bin/whoop-scraper"]
+ENTRYPOINT ["/app/.venv/bin/whoop-scraper"]
+CMD ["--help"]

@@ -1,7 +1,10 @@
-"""Configuration management via environment variables."""
+"""Validated, secret-safe configuration management."""
 
 from pathlib import Path
+from typing import Literal, Self
 
+from psycopg.conninfo import make_conninfo
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,45 +14,52 @@ def get_default_token_path() -> str:
 
 
 class Settings(BaseSettings):
-    """Application settings loaded from environment variables.
+    """Application settings loaded from ``WHOOP_*`` environment variables."""
 
-    All configuration is done via environment variables.
-    Prefix WHOOP_ is used for all settings.
-    Loads from .env file if present.
-    """
-
-    # Database settings
     db_host: str = "localhost"
     db_port: int = 5432
     db_name: str = "health"
     db_user: str = "health"
     db_password: str = ""
-
-    # Whoop OAuth2 settings
     client_id: str = ""
     client_secret: str = ""
-    access_token: str = ""  # Can be set via env var for containerized deployments
-    refresh_token: str = ""  # Can be set via env var for containerized deployments
-    token_path: str = ""  # Defaults to ~/.config/whoop-scraper/tokens.json
-
-    # Security settings
-    encryption_key: str = ""  # Fernet key for encrypting tokens in database
-
-    # Scraping settings
-    scrape_days: int = 7  # Number of days to scrape
+    access_token: str = ""
+    refresh_token: str = ""
+    token_path: str = ""
+    encryption_key: str = ""
+    environment: Literal["local", "production"] = "local"
+    scrape_days: int = 7
 
     model_config = SettingsConfigDict(
-        env_prefix="WHOOP_",
-        env_file=".env",
-        env_file_encoding="utf-8",
+        env_prefix="WHOOP_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
+
+    @model_validator(mode="after")
+    def validate_security(self) -> Self:
+        if self.environment == "production" and not self.encryption_key:
+            raise ValueError("WHOOP_ENCRYPTION_KEY is required in production")
+        if bool(self.access_token) != bool(self.refresh_token):
+            raise ValueError("WHOOP_ACCESS_TOKEN and WHOOP_REFRESH_TOKEN must be set together")
+        if self.scrape_days < 0:
+            raise ValueError("WHOOP_SCRAPE_DAYS must not be negative")
+        if not 1 <= self.db_port <= 65535:
+            raise ValueError("WHOOP_DB_PORT is invalid")
+        return self
 
     @property
     def database_url(self) -> str:
-        """Construct PostgreSQL connection URL."""
-        return f"postgresql://{self.db_user}:{self.db_password}@{self.db_host}:{self.db_port}/{self.db_name}"
+        """Build a libpq conninfo without unsafe URI interpolation."""
+        return make_conninfo(
+            host=self.db_host,
+            port=self.db_port,
+            dbname=self.db_name,
+            user=self.db_user,
+            password=self.db_password,
+            application_name="whoop-scraper",
+            connect_timeout=10,
+        )
 
 
 def get_settings() -> Settings:
-    """Get application settings singleton."""
+    """Load application settings."""
     return Settings()

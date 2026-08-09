@@ -1,139 +1,153 @@
-"""Main scraper orchestration for all Whoop API endpoints."""
+"""Audited orchestration across all WHOOP endpoints."""
 
 import logging
+from collections.abc import Callable
+from datetime import date
 from typing import Any
 
 import psycopg
 
 from whoop_scraper.api_client import WhoopAPIClient, get_date_range
-from whoop_scraper.auth import DatabaseTokenStorage, WhoopAuth
+from whoop_scraper.auth import WhoopAuth
 from whoop_scraper.config import get_settings
 from whoop_scraper.db import operations as ops
+from whoop_scraper.db.sync_runs import fail_run, finish_run, start_run
 
 logger = logging.getLogger(__name__)
+Connection = psycopg.Connection[tuple[object, ...]]
+_SYNC_LOCK_ID = 8_972_004_213
 
 
 class WhoopScraper:
-    """Orchestrates scraping all Whoop API endpoints and storing in database."""
+    """Fetch every supported endpoint while preserving auditable partial progress."""
 
     def __init__(
-        self,
-        days: int = 7,
-        start_date: str | None = None,
-        end_date: str | None = None,
+        self, days: int = 7, start_date: str | None = None, end_date: str | None = None
     ) -> None:
-        """Initialize scraper.
-
-        Args:
-            days: Number of days to scrape (default 7, ignored if start/end provided)
-            start_date: Explicit start date (YYYY-MM-DD)
-            end_date: Explicit end date (YYYY-MM-DD)
-        """
-        self.days = days
-        if start_date and end_date:
-            self.start_date = start_date
-            self.end_date = end_date
+        if bool(start_date) != bool(end_date):
+            raise ValueError("start-date and end-date must be provided together")
+        if start_date is not None and end_date is not None:
+            start = date.fromisoformat(start_date)
+            end = date.fromisoformat(end_date)
+            if start > end:
+                raise ValueError("start-date must not be after end-date")
+            self.start_date, self.end_date = start.isoformat(), end.isoformat()
         else:
             self.start_date, self.end_date = get_date_range(days)
+        self.days = days
         self.settings = get_settings()
-
-        # Use database token storage for stateless container deployments
-        # Encryption key is optional - if not set, tokens are stored in plaintext
-        token_storage = DatabaseTokenStorage(
-            self.settings.database_url,
-            encryption_key=self.settings.encryption_key or None,
-        )
-        self.auth = WhoopAuth(token_storage=token_storage)
+        self.auth = WhoopAuth()
         self.client = WhoopAPIClient(self.auth)
         self.stats: dict[str, Any] = {}
 
+    @staticmethod
+    def _safe_error(exc: Exception) -> str:
+        """Return useful error metadata without exception text, URLs, or credentials."""
+        return f"{type(exc).__name__}: endpoint failed"
+
+    def _endpoint(
+        self,
+        conn: Connection,
+        name: str,
+        fetch: Callable[[], Any],
+        persist: Callable[[Connection, Any], int],
+    ) -> Any | None:
+        fetched = 0
+        try:
+            payload = fetch()
+            fetched = len(payload) if isinstance(payload, list) else 1
+            written = persist(conn, payload)
+            self.stats[name] = {"success": True, "records": fetched, "written": written}
+            return payload
+        except Exception as exc:
+            conn.rollback()
+            error = self._safe_error(exc)
+            logger.error("Endpoint %s failed (%s)", name, type(exc).__name__)
+            self.stats[name] = {
+                "success": False,
+                "records": fetched,
+                "written": 0,
+                "error": error,
+            }
+            return None
+
+    @staticmethod
+    def _profile_user_id(current_profile: Any | None) -> str:
+        """Resolve body ownership only from the profile confirmed by this sync."""
+        if isinstance(current_profile, dict):
+            user_id = current_profile.get("user_id")
+            if user_id not in (None, ""):
+                return str(user_id)
+        raise ValueError("Body measurement requires a profile confirmed by the current sync")
+
     def scrape_all(self) -> dict[str, Any]:
-        """Scrape all endpoints and store in database.
-
-        Returns:
-            Dictionary with statistics about what was scraped
-        """
-        logger.info(
-            "Starting scrape for %d days: %s to %s",
-            self.days, self.start_date, self.end_date
-        )
-
-        with psycopg.connect(self.settings.database_url) as conn:
-            # User info (no date range)
-            self._scrape_user_profile(conn)
-            self._scrape_body_measurement(conn)
-
-            # Time-series endpoints (with date range)
-            self._scrape_cycles(conn)
-            self._scrape_recovery(conn)
-            self._scrape_sleep(conn)
-            self._scrape_workouts(conn)
-
-        logger.info("Scrape completed successfully")
-        return self.stats
-
-    def _scrape_user_profile(self, conn: psycopg.Connection[tuple[object, ...]]) -> None:
-        """Scrape user profile endpoint."""
+        """Serialize and scrape all endpoints while preserving partial commits."""
         try:
-            logger.info("Scraping user_profile...")
-            data = self.client.get_user_profile()
-            ops.upsert_user_profile(conn, data)
-            self.stats["user_profile"] = {"success": True, "records": 1}
-        except Exception as e:
-            logger.error("Failed to scrape user_profile: %s", e)
-            self.stats["user_profile"] = {"success": False, "error": str(e)}
-
-    def _scrape_body_measurement(self, conn: psycopg.Connection[tuple[object, ...]]) -> None:
-        """Scrape body measurement endpoint."""
-        try:
-            logger.info("Scraping body_measurement...")
-            data = self.client.get_body_measurement()
-            ops.upsert_body_measurement(conn, data)
-            self.stats["body_measurement"] = {"success": True, "records": 1}
-        except Exception as e:
-            logger.error("Failed to scrape body_measurement: %s", e)
-            self.stats["body_measurement"] = {"success": False, "error": str(e)}
-
-    def _scrape_cycles(self, conn: psycopg.Connection[tuple[object, ...]]) -> None:
-        """Scrape physiological cycles endpoint."""
-        try:
-            logger.info("Scraping cycles...")
-            data = self.client.get_cycles(self.start_date, self.end_date)
-            count = ops.upsert_cycles(conn, data)
-            self.stats["cycles"] = {"success": True, "records": count}
-        except Exception as e:
-            logger.error("Failed to scrape cycles: %s", e)
-            self.stats["cycles"] = {"success": False, "error": str(e)}
-
-    def _scrape_recovery(self, conn: psycopg.Connection[tuple[object, ...]]) -> None:
-        """Scrape recovery endpoint."""
-        try:
-            logger.info("Scraping recovery...")
-            data = self.client.get_recovery(self.start_date, self.end_date)
-            count = ops.upsert_recovery(conn, data)
-            self.stats["recovery"] = {"success": True, "records": count}
-        except Exception as e:
-            logger.error("Failed to scrape recovery: %s", e)
-            self.stats["recovery"] = {"success": False, "error": str(e)}
-
-    def _scrape_sleep(self, conn: psycopg.Connection[tuple[object, ...]]) -> None:
-        """Scrape sleep endpoint."""
-        try:
-            logger.info("Scraping sleep...")
-            data = self.client.get_sleep(self.start_date, self.end_date)
-            count = ops.upsert_sleep(conn, data)
-            self.stats["sleep"] = {"success": True, "records": count}
-        except Exception as e:
-            logger.error("Failed to scrape sleep: %s", e)
-            self.stats["sleep"] = {"success": False, "error": str(e)}
-
-    def _scrape_workouts(self, conn: psycopg.Connection[tuple[object, ...]]) -> None:
-        """Scrape workouts endpoint."""
-        try:
-            logger.info("Scraping workouts...")
-            data = self.client.get_workouts(self.start_date, self.end_date)
-            count = ops.upsert_workouts(conn, data)
-            self.stats["workouts"] = {"success": True, "records": count}
-        except Exception as e:
-            logger.error("Failed to scrape workouts: %s", e)
-            self.stats["workouts"] = {"success": False, "error": str(e)}
+            with psycopg.connect(self.settings.database_url) as conn:
+                lock_acquired = False
+                try:
+                    # This session lock must precede start_run and every fetch. Endpoint
+                    # commits do not release it, so profile/body snapshots are protected too.
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_lock(%s)", (_SYNC_LOCK_ID,))
+                        lock_acquired = True
+                    conn.commit()
+                    run_id = start_run(conn, self.start_date, self.end_date)
+                    try:
+                        profile = self._endpoint(
+                            conn,
+                            "user_profile",
+                            self.client.get_user_profile,
+                            ops.upsert_user_profile,
+                        )
+                        self._endpoint(
+                            conn,
+                            "body_measurement",
+                            self.client.get_body_measurement,
+                            lambda db, body: ops.upsert_body_measurement(
+                                db, body, self._profile_user_id(profile)
+                            ),
+                        )
+                        self._endpoint(
+                            conn,
+                            "cycles",
+                            lambda: self.client.get_cycles(self.start_date, self.end_date),
+                            ops.upsert_cycles,
+                        )
+                        self._endpoint(
+                            conn,
+                            "recovery",
+                            lambda: self.client.get_recovery(self.start_date, self.end_date),
+                            ops.upsert_recovery,
+                        )
+                        self._endpoint(
+                            conn,
+                            "sleep",
+                            lambda: self.client.get_sleep(self.start_date, self.end_date),
+                            ops.upsert_sleep,
+                        )
+                        self._endpoint(
+                            conn,
+                            "workouts",
+                            lambda: self.client.get_workouts(self.start_date, self.end_date),
+                            ops.upsert_workouts,
+                        )
+                        status = finish_run(conn, run_id, self.stats)
+                        return {"run_id": str(run_id), "status": status, "endpoints": self.stats}
+                    except BaseException:
+                        conn.rollback()
+                        try:
+                            fail_run(conn, run_id, self.stats)
+                        except Exception:
+                            conn.rollback()
+                            logger.error("Failed to finalize interrupted sync run")
+                        raise
+                finally:
+                    if lock_acquired:
+                        conn.rollback()
+                        with conn.cursor() as cur:
+                            cur.execute("SELECT pg_advisory_unlock(%s)", (_SYNC_LOCK_ID,))
+                        conn.commit()
+        finally:
+            self.client.close()
+            self.auth.close()

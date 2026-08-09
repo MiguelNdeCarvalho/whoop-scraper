@@ -6,14 +6,17 @@ Whoop requires the 'offline' scope to receive refresh tokens.
 
 import json
 import logging
+import os
 import secrets
+import tempfile
 import urllib.parse
 import webbrowser
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Thread
 from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
@@ -41,12 +44,25 @@ class TokenStorageProtocol(Protocol):
         """Clear stored tokens."""
         ...
 
+    def refresh_lock(self) -> AbstractContextManager[None]:
+        """Serialize a token refresh across cooperating processes."""
+        ...
+
 
 AUTHORIZE_URL = "https://api.prod.whoop.com/oauth/oauth2/auth"
 TOKEN_URL = "https://api.prod.whoop.com/oauth/oauth2/token"
+OAUTH_CALLBACK_TIMEOUT_SECONDS = 300.0
 
 # Whoop API scopes - 'offline' is required for refresh tokens
-ALL_SCOPES = ["offline", "read:profile", "read:body_measurement", "read:cycles", "read:recovery", "read:sleep", "read:workout"]
+ALL_SCOPES = [
+    "offline",
+    "read:profile",
+    "read:body_measurement",
+    "read:cycles",
+    "read:recovery",
+    "read:sleep",
+    "read:workout",
+]
 
 
 @dataclass
@@ -83,14 +99,22 @@ class OAuthTokens:
 
     @classmethod
     def from_token_response(cls, response: dict[str, Any]) -> "OAuthTokens":
-        """Create from Whoop API token response."""
-        expires_in = response.get("expires_in", 3600)  # Default 1h
+        """Validate and convert an OAuth token response, including rotation."""
+        access_token = response.get("access_token")
+        refresh_token = response.get("refresh_token")
+        expires_in = response.get("expires_in", 3600)
+        if not isinstance(access_token, str) or not access_token:
+            raise ValueError("OAuth response did not contain an access token")
+        if not isinstance(refresh_token, str) or not refresh_token:
+            raise ValueError("OAuth response did not contain a refresh token")
+        if not isinstance(expires_in, (int, float)) or expires_in <= 0:
+            raise ValueError("OAuth response contained an invalid expiry")
         expires_at = datetime.now(UTC) + timedelta(seconds=expires_in)
         return cls(
-            access_token=response["access_token"],
-            refresh_token=response["refresh_token"],
+            access_token=access_token,
+            refresh_token=refresh_token,
             expires_at=expires_at,
-            token_type=response.get("token_type", "bearer"),
+            token_type=str(response.get("token_type", "bearer")),
         )
 
 
@@ -116,11 +140,23 @@ class TokenStorage:
             self.path = path
 
     def save(self, tokens: OAuthTokens) -> None:
-        """Save tokens to file."""
-        # Create parent directory if it doesn't exist
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(tokens.to_dict(), indent=2))
-        self.path.chmod(0o600)  # Restrict permissions
+        """Atomically save tokens with restrictive permissions from creation."""
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.path.parent.chmod(0o700)
+        fd, temporary_name = tempfile.mkstemp(prefix=f".{self.path.name}.", dir=self.path.parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as temporary:
+                json.dump(tokens.to_dict(), temporary, indent=2)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_name, self.path)
+        except BaseException:
+            with suppress(OSError):
+                os.close(fd)
+            with suppress(FileNotFoundError):
+                os.unlink(temporary_name)
+            raise
         logger.info("Tokens saved to %s", self.path)
 
     def load(self) -> OAuthTokens | None:
@@ -154,6 +190,11 @@ class TokenStorage:
         if self.path.exists():
             self.path.unlink()
             logger.info("Tokens cleared")
+
+    @contextmanager
+    def refresh_lock(self) -> Iterator[None]:
+        """File storage is intended for one local process, so no lock is needed."""
+        yield
 
 
 class DatabaseTokenStorage:
@@ -218,7 +259,7 @@ class DatabaseTokenStorage:
                 },
             )
             conn.commit()
-        logger.info("Tokens saved to database (encrypted)")
+        logger.info("Tokens saved to database")
 
     def load(self) -> OAuthTokens | None:
         """Load tokens from database, falling back to env vars for bootstrap.
@@ -246,8 +287,8 @@ class DatabaseTokenStorage:
                         expires_at=row[2],
                         token_type=row[3] or "bearer",
                     )
-        except psycopg.Error as e:
-            logger.warning("Failed to load tokens from database: %s", e)
+        except psycopg.Error:
+            logger.warning("Failed to load tokens from database")
 
         # Fall back to env vars (initial bootstrap only)
         settings = get_settings()
@@ -271,6 +312,32 @@ class DatabaseTokenStorage:
             cur.execute("DELETE FROM whoop_oauth_tokens WHERE id = 1")
             conn.commit()
         logger.info("Tokens cleared from database")
+
+    @contextmanager
+    def refresh_lock(self) -> Iterator[None]:
+        """Hold a PostgreSQL session lock across reload, HTTP refresh, and save."""
+        import psycopg
+
+        lock_id = 8_972_004_212
+        with psycopg.connect(self.database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_lock(%s)", (lock_id,))
+            conn.commit()
+            try:
+                yield
+            finally:
+                conn.rollback()
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (lock_id,))
+                conn.commit()
+
+
+def create_token_storage() -> DatabaseTokenStorage:
+    """Create the canonical PostgreSQL token backend from application settings."""
+    settings = get_settings()
+    return DatabaseTokenStorage(
+        settings.database_url, encryption_key=settings.encryption_key or None
+    )
 
 
 class OAuthCallbackHandler(BaseHTTPRequestHandler):
@@ -316,19 +383,27 @@ class WhoopAuth:
         client_id: str | None = None,
         client_secret: str | None = None,
         token_storage: TokenStorageProtocol | None = None,
+        http_client: httpx.Client | None = None,
     ) -> None:
         """Initialize OAuth handler.
 
         Args:
             client_id: Whoop OAuth client ID. Defaults to WHOOP_CLIENT_ID env var.
             client_secret: Whoop OAuth client secret. Defaults to WHOOP_CLIENT_SECRET env var.
-            token_storage: Token storage backend. Defaults to file storage.
+            token_storage: Explicit token backend. Defaults to canonical PostgreSQL storage.
         """
         settings = get_settings()
         self.client_id = client_id or settings.client_id
         self.client_secret = client_secret or settings.client_secret
-        self.storage: TokenStorageProtocol = token_storage or TokenStorage()
+        self.storage: TokenStorageProtocol = (
+            token_storage if token_storage is not None else create_token_storage()
+        )
         self._tokens: OAuthTokens | None = None
+        self._http_client = http_client or httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0))
+
+    def close(self) -> None:
+        """Close OAuth HTTP connections."""
+        self._http_client.close()
 
     def get_authorization_url(
         self,
@@ -380,54 +455,71 @@ class WhoopAuth:
             "client_secret": self.client_secret,
         }
 
-        response = httpx.post(
-            TOKEN_URL,
-            data=data,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        response = self._http_client.post(
+            TOKEN_URL, data=data, headers={"Content-Type": "application/x-www-form-urlencoded"}
         )
         response.raise_for_status()
-
-        tokens = OAuthTokens.from_token_response(response.json())
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ValueError("OAuth response was not valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("OAuth response must be a JSON object")
+        tokens = OAuthTokens.from_token_response(payload)
         self.storage.save(tokens)
         self._tokens = tokens
         logger.info("Authorization successful, tokens stored")
         return tokens
 
-    def refresh_tokens(self, refresh_token: str | None = None) -> OAuthTokens:
-        """Refresh access token using refresh token.
+    def refresh_tokens(
+        self, refresh_token: str | None = None, *, only_if_expired: bool = False
+    ) -> OAuthTokens:
+        """Refresh and atomically rotate the stored token pair.
 
-        Args:
-            refresh_token: Refresh token. If not provided, uses stored token.
-
-        Returns:
-            New OAuth tokens (both access and refresh tokens are new)
+        Database storage holds a cross-process advisory lock over the fresh
+        reload, remote refresh, and save. ``only_if_expired`` lets
+        :meth:`get_valid_token` avoid refreshing after another process won the
+        race and already stored a valid pair.
         """
-        if refresh_token is None:
-            tokens = self.storage.load()
-            if tokens is None:
+        with self.storage.refresh_lock():
+            stored = self.storage.load()
+            if only_if_expired and stored is not None and not stored.is_expired():
+                self._tokens = stored
+                return stored
+
+            if only_if_expired:
+                token_to_refresh = stored.refresh_token if stored is not None else None
+            else:
+                token_to_refresh = refresh_token
+                if token_to_refresh is None and stored is not None:
+                    token_to_refresh = stored.refresh_token
+            if token_to_refresh is None:
                 raise ValueError("No stored tokens and no refresh_token provided")
-            refresh_token = tokens.refresh_token
 
-        data = {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-            "scope": " ".join(ALL_SCOPES),  # Request offline scope for new refresh token
-        }
-
-        response = httpx.post(
-            TOKEN_URL,
-            data=data,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-        )
-        response.raise_for_status()
-
-        tokens = OAuthTokens.from_token_response(response.json())
-        self.storage.save(tokens)
-        self._tokens = tokens
-        logger.info("Tokens refreshed successfully")
-        return tokens
+            data = {
+                "grant_type": "refresh_token",
+                "refresh_token": token_to_refresh,
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "scope": " ".join(ALL_SCOPES),
+            }
+            response = self._http_client.post(
+                TOKEN_URL,
+                data=data,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            response.raise_for_status()
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise ValueError("OAuth response was not valid JSON") from exc
+            if not isinstance(payload, dict):
+                raise ValueError("OAuth response must be a JSON object")
+            tokens = OAuthTokens.from_token_response(payload)
+            self.storage.save(tokens)
+            self._tokens = tokens
+            logger.info("Tokens refreshed successfully")
+            return tokens
 
     def get_valid_token(self) -> str:
         """Get a valid access token, refreshing if necessary.
@@ -447,7 +539,7 @@ class WhoopAuth:
         # Refresh if expired
         if tokens.is_expired():
             logger.info("Access token expired, refreshing...")
-            tokens = self.refresh_tokens(tokens.refresh_token)
+            tokens = self.refresh_tokens(only_if_expired=True)
 
         self._tokens = tokens
         return tokens.access_token
@@ -478,29 +570,28 @@ class WhoopAuth:
         OAuthCallbackHandler.state = None
         OAuthCallbackHandler.error = None
 
-        # Start callback server
         server = HTTPServer(("localhost", port), OAuthCallbackHandler)
-        server_thread = Thread(target=server.handle_request)
-        server_thread.start()
+        server.timeout = OAUTH_CALLBACK_TIMEOUT_SECONDS
+        try:
+            logger.info("Opening browser for authorization...")
+            logger.info("If browser doesn't open, visit: %s", auth_url)
 
-        logger.info("Opening browser for authorization...")
-        logger.info("If browser doesn't open, visit: %s", auth_url)
+            if open_browser:
+                webbrowser.open(auth_url)
 
-        if open_browser:
-            webbrowser.open(auth_url)
+            # Synchronous request handling honors HTTPServer.timeout and cannot
+            # leave a callback thread blocked after this method returns.
+            server.handle_request()
 
-        # Wait for callback
-        server_thread.join(timeout=300)  # 5 minute timeout
-        server.server_close()
+            if OAuthCallbackHandler.error:
+                raise ValueError(f"Authorization failed: {OAuthCallbackHandler.error}")
 
-        if OAuthCallbackHandler.error:
-            raise ValueError(f"Authorization failed: {OAuthCallbackHandler.error}")
+            if OAuthCallbackHandler.authorization_code is None:
+                raise ValueError("Authorization timed out or failed")
 
-        if OAuthCallbackHandler.authorization_code is None:
-            raise ValueError("Authorization timed out or failed")
+            if OAuthCallbackHandler.state != expected_state:
+                raise ValueError("State mismatch - possible CSRF attack")
 
-        if OAuthCallbackHandler.state != expected_state:
-            raise ValueError("State mismatch - possible CSRF attack")
-
-        # Exchange code for tokens
-        return self.exchange_code(OAuthCallbackHandler.authorization_code, redirect_uri)
+            return self.exchange_code(OAuthCallbackHandler.authorization_code, redirect_uri)
+        finally:
+            server.server_close()
