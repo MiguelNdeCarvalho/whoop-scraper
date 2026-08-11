@@ -12,7 +12,7 @@ from types import FrameType
 import httpx
 import psycopg
 
-from whoop_scraper.auth import WhoopAuth
+from whoop_scraper.auth import OAuthRefreshError, WhoopAuth
 from whoop_scraper.config import get_settings
 from whoop_scraper.db.schema import get_schema_sql, init_schema
 
@@ -81,6 +81,9 @@ def cmd_auth(args: argparse.Namespace) -> int:
                 print("Tokens refreshed successfully!")
                 print(f"Expires at: {tokens.expires_at}")
                 return 0
+            except OAuthRefreshError as exc:
+                logger.error("Failed to refresh tokens (%s): %s", exc.category, exc.guidance)
+                return 1
             except (ValueError, httpx.HTTPError):
                 logger.error("Failed to refresh tokens")
                 return 1
@@ -115,6 +118,9 @@ def cmd_test_api(args: argparse.Namespace) -> int:
     try:
         try:
             token = auth.get_valid_token()
+        except OAuthRefreshError as exc:
+            logger.error("No valid token (%s): %s", exc.category, exc.guidance)
+            return 1
         except ValueError as e:
             logger.error("No valid token: %s", e)
             print("Run 'whoop-scraper auth' first to authorize.")

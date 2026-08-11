@@ -1,10 +1,15 @@
 import signal
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from whoop_scraper import _exit_on_sigterm
+from whoop_scraper.auth import OAuthRefreshOutcomeUnknownError, OAuthTokens, WhoopAuth
 from whoop_scraper.scraper import WhoopScraper
 
 
@@ -121,6 +126,128 @@ def test_body_is_not_persisted_when_current_profile_endpoint_fails() -> None:
     assert conn.calls == []
 
 
+def test_authentication_preflight_attempts_refresh_once_and_skips_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = Connection()
+    scraper = bare_scraper()
+    scraper.start_date = "2024-01-01"
+    scraper.end_date = "2024-01-02"
+    scraper.settings = SimpleNamespace(database_url="postgresql://unused")
+    refresh_requests = 0
+
+    class Storage:
+        tokens = OAuthTokens(
+            "expired-access", "refresh-secret", datetime.now(UTC) - timedelta(hours=1)
+        )
+
+        def save(self, tokens: OAuthTokens) -> None:
+            self.tokens = tokens
+
+        def load(self) -> OAuthTokens:
+            return self.tokens
+
+        def clear(self) -> None:
+            pass
+
+        @contextmanager
+        def refresh_lock(self) -> Iterator[None]:
+            yield
+
+    def refresh_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal refresh_requests
+        refresh_requests += 1
+        return httpx.Response(502)
+
+    class Client:
+        closed = False
+        fetches = 0
+
+        def get_user_profile(self) -> dict[str, Any]:
+            self.fetches += 1
+            return {}
+
+        def close(self) -> None:
+            self.closed = True
+
+    scraper.auth = WhoopAuth(
+        "id",
+        "client-secret",
+        Storage(),
+        http_client=httpx.Client(transport=httpx.MockTransport(refresh_handler)),
+    )
+    client = Client()
+    scraper.client = client  # type: ignore[assignment]
+    monkeypatch.setattr("whoop_scraper.scraper.psycopg.connect", lambda _url: conn)
+
+    result = scraper.scrape_all()
+
+    assert result["status"] == "failed"
+    assert result["endpoints"] == {
+        "authentication": {
+            "success": False,
+            "records": 0,
+            "written": 0,
+            "error": "refresh_outcome_unknown",
+        }
+    }
+    assert refresh_requests == 1
+    assert client.fetches == 0
+    assert conn.run_status == "failed"
+    assert client.closed
+
+
+def test_authentication_failure_during_endpoint_aborts_remaining_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = Connection()
+    scraper = bare_scraper()
+    scraper.start_date = "2024-01-01"
+    scraper.end_date = "2024-01-02"
+    scraper.settings = SimpleNamespace(database_url="postgresql://unused")
+
+    class Auth:
+        calls = 0
+        closed = False
+
+        def get_valid_token(self) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                return "preflight-access"
+            raise OAuthRefreshOutcomeUnknownError()
+
+        def close(self) -> None:
+            self.closed = True
+
+    class Client:
+        attempted: list[str] = []
+        closed = False
+
+        def get_user_profile(self) -> dict[str, Any]:
+            self.attempted.append("user_profile")
+            auth.get_valid_token()
+            return {"user_id": "never-returned"}
+
+        def close(self) -> None:
+            self.closed = True
+
+    auth = Auth()
+    client = Client()
+    scraper.auth = auth  # type: ignore[assignment]
+    scraper.client = client  # type: ignore[assignment]
+    monkeypatch.setattr("whoop_scraper.scraper.psycopg.connect", lambda _url: conn)
+
+    result = scraper.scrape_all()
+
+    assert result["status"] == "failed"
+    assert result["endpoints"]["authentication"]["error"] == "refresh_outcome_unknown"
+    assert auth.calls == 2
+    assert client.attempted == ["user_profile"]
+    assert conn.run_status == "failed"
+    assert auth.closed
+    assert client.closed
+
+
 @pytest.mark.parametrize("interruption", [KeyboardInterrupt(), SystemExit(143)])
 def test_base_exception_after_start_marks_run_failed_and_cleans_up(
     monkeypatch: pytest.MonkeyPatch, interruption: BaseException
@@ -142,6 +269,9 @@ def test_base_exception_after_start_marks_run_failed_and_cleans_up(
 
     class Auth:
         closed = False
+
+        def get_valid_token(self) -> str:
+            return "valid-access"
 
         def close(self) -> None:
             self.closed = True

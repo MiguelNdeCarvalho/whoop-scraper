@@ -200,10 +200,20 @@ docker compose --env-file /mnt/user/appdata/whoop-scraper/whoop.env \
 The scraper automatically handles token refresh:
 
 1. On startup, loads tokens from database (or env vars for initial bootstrap)
-2. Before each API call, checks if access token is expired (with 5-min buffer)
-3. If expired, uses refresh token to get new tokens from Whoop
+2. Before endpoint collection, checks if the access token is expired (with 5-min buffer)
+3. If expired, uses the refresh token once to get new tokens from Whoop
 4. New tokens (both access AND refresh) are saved to database
 5. This ensures tokens persist across container restarts
+
+WHOOP rotates refresh tokens, so refresh requests are not safe to replay after an
+ambiguous transport error or `5xx` response. The scraper stops rather than retrying
+the same token for every endpoint. For `refresh_outcome_unknown`, do not replay the
+token automatically: first check whether another process stored a newer pair, then
+check WHOOP's status. `refresh_invalid_grant` means the stored grant was rejected
+and normally requires `whoop-scraper auth` (without `--refresh`) to authorize again.
+`refresh_persistence_failed` means WHOOP returned a new pair but local storage failed;
+do not use the previously stored refresh token again. Raw OAuth responses and
+credentials are never written to logs.
 
 ## Token Security
 
