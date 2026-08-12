@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
+from importlib.metadata import version as package_version
 from types import FrameType
 
 import httpx
@@ -16,7 +17,7 @@ from whoop_scraper.auth import OAuthRefreshError, WhoopAuth
 from whoop_scraper.config import get_settings
 from whoop_scraper.db.schema import get_schema_sql, init_schema
 
-__version__ = "0.1.0"
+__version__ = package_version("whoop-scraper")
 
 logging.basicConfig(
     level=logging.INFO,
