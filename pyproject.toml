@@ -1,6 +1,6 @@
 [project]
 name = "whoop-scraper"
-version = "0.1.1"
+version = "0.1.2"
 description = "Scrapes Whoop API health metrics and stores them in PostgreSQL"
 readme = "README.md"
 authors = [

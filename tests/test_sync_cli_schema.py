@@ -1,12 +1,13 @@
 import argparse
 import logging
 from datetime import UTC, datetime
+from importlib.metadata import version as package_version
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 
-from whoop_scraper import cmd_auth, cmd_scrape
+from whoop_scraper import __version__, cmd_auth, cmd_scrape
 from whoop_scraper.auth import OAuthRefreshRejectedError, OAuthTokens
 from whoop_scraper.db.schema import get_schema_sql
 from whoop_scraper.db.sync_runs import (
@@ -15,6 +16,10 @@ from whoop_scraper.db.sync_runs import (
     fail_run,
     finish_run,
 )
+
+
+def test_cli_version_matches_package_metadata() -> None:
+    assert __version__ == package_version("whoop-scraper")
 
 
 class Cursor:
