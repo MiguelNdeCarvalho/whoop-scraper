@@ -52,6 +52,72 @@ class TokenStorageProtocol(Protocol):
 AUTHORIZE_URL = "https://api.prod.whoop.com/oauth/oauth2/auth"
 TOKEN_URL = "https://api.prod.whoop.com/oauth/oauth2/token"
 OAUTH_CALLBACK_TIMEOUT_SECONDS = 300.0
+_SAFE_OAUTH_ERROR_CODES = frozenset(
+    {
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    }
+)
+
+
+class OAuthRefreshError(RuntimeError):
+    """Secret-safe base error for a failed rotating-token refresh."""
+
+    category = "refresh_failed"
+
+    def __init__(self, guidance: str) -> None:
+        self.guidance = guidance
+        super().__init__(guidance)
+
+
+class OAuthRefreshOutcomeUnknownError(OAuthRefreshError):
+    """The refresh may have rotated remotely, so replay is unsafe."""
+
+    category = "refresh_outcome_unknown"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "WHOOP refresh outcome is unknown; the rotating refresh token was not retried. "
+            "Do not replay it automatically; check for a newer stored token or reauthorize"
+        )
+
+
+class OAuthRefreshPersistenceError(OAuthRefreshError):
+    """WHOOP rotated the token pair but durable storage failed."""
+
+    category = "refresh_persistence_failed"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "WHOOP returned a rotated token pair but it could not be stored; "
+            "do not refresh again with the previously stored token"
+        )
+
+
+class OAuthRefreshRejectedError(OAuthRefreshError):
+    """WHOOP definitively rejected the refresh request."""
+
+    def __init__(self, oauth_error: str | None = None) -> None:
+        self.oauth_error = oauth_error
+        if oauth_error == "invalid_grant":
+            self.category = "refresh_invalid_grant"
+            guidance = (
+                "WHOOP rejected the stored refresh token (invalid_grant); "
+                "run 'whoop-scraper auth' to reauthorize"
+            )
+        else:
+            self.category = "refresh_rejected"
+            suffix = f" ({oauth_error})" if oauth_error is not None else ""
+            guidance = (
+                f"WHOOP rejected the refresh request{suffix}; "
+                "check OAuth configuration or retry later"
+            )
+        super().__init__(guidance)
+
 
 # Whoop API scopes - 'offline' is required for refresh tokens
 ALL_SCOPES = [
@@ -471,6 +537,18 @@ class WhoopAuth:
         logger.info("Authorization successful, tokens stored")
         return tokens
 
+    @staticmethod
+    def _safe_oauth_error(response: httpx.Response) -> str | None:
+        """Return only a recognized OAuth error identifier from a response."""
+        try:
+            payload = response.json()
+        except ValueError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        error = payload.get("error")
+        return error if isinstance(error, str) and error in _SAFE_OAUTH_ERROR_CODES else None
+
     def refresh_tokens(
         self, refresh_token: str | None = None, *, only_if_expired: bool = False
     ) -> OAuthTokens:
@@ -501,23 +579,38 @@ class WhoopAuth:
                 "refresh_token": token_to_refresh,
                 "client_id": self.client_id,
                 "client_secret": self.client_secret,
-                "scope": " ".join(ALL_SCOPES),
+                "scope": "offline",
             }
-            response = self._http_client.post(
-                TOKEN_URL,
-                data=data,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-            response.raise_for_status()
+            try:
+                response = self._http_client.post(
+                    TOKEN_URL,
+                    data=data,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+            except httpx.TransportError as exc:
+                raise OAuthRefreshOutcomeUnknownError() from exc
+
+            if response.status_code >= 500 or response.status_code == 408:
+                raise OAuthRefreshOutcomeUnknownError()
+            if response.is_error:
+                raise OAuthRefreshRejectedError(self._safe_oauth_error(response))
+
             try:
                 payload = response.json()
+                if not isinstance(payload, dict):
+                    raise ValueError("OAuth response must be a JSON object")
+                tokens = OAuthTokens.from_token_response(payload)
             except ValueError as exc:
-                raise ValueError("OAuth response was not valid JSON") from exc
-            if not isinstance(payload, dict):
-                raise ValueError("OAuth response must be a JSON object")
-            tokens = OAuthTokens.from_token_response(payload)
-            self.storage.save(tokens)
+                # A successful status with an unusable response may already have
+                # consumed the rotating token. Replaying it is not safe.
+                raise OAuthRefreshOutcomeUnknownError() from exc
+            # Cache the confirmed replacement before persistence so callers in this
+            # process cannot replay the old rotating token if durable storage fails.
             self._tokens = tokens
+            try:
+                self.storage.save(tokens)
+            except Exception as exc:
+                raise OAuthRefreshPersistenceError() from exc
             logger.info("Tokens refreshed successfully")
             return tokens
 

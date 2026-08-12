@@ -12,7 +12,14 @@ from psycopg.conninfo import conninfo_to_dict
 from pydantic import ValidationError
 
 import whoop_scraper.auth as auth_module
-from whoop_scraper.auth import OAuthTokens, TokenStorage, WhoopAuth
+from whoop_scraper.auth import (
+    OAuthRefreshOutcomeUnknownError,
+    OAuthRefreshPersistenceError,
+    OAuthRefreshRejectedError,
+    OAuthTokens,
+    TokenStorage,
+    WhoopAuth,
+)
 from whoop_scraper.config import Settings
 
 
@@ -66,6 +73,119 @@ def test_expired_token_refresh_requires_and_saves_rotated_refresh_token() -> Non
     auth.close()
 
 
+def test_refresh_502_is_categorized_without_changing_stored_tokens() -> None:
+    old = OAuthTokens("expired-access", "refresh-secret", datetime.now(UTC) - timedelta(hours=1))
+    storage = MemoryStorage(old)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(502, text="gateway body with refresh-secret")
+
+    auth = WhoopAuth(
+        "client-id",
+        "client-secret",
+        storage,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(OAuthRefreshOutcomeUnknownError) as caught:
+        auth.get_valid_token()
+
+    assert caught.value.category == "refresh_outcome_unknown"
+    assert "refresh-secret" not in str(caught.value)
+    assert "client-secret" not in str(caught.value)
+    assert storage.tokens is old
+    assert len(requests) == 1
+    form = httpx.QueryParams(requests[0].content.decode())
+    assert form["scope"] == "offline"
+    assert "read:profile" not in form["scope"]
+    auth.close()
+
+
+def test_refresh_storage_failure_does_not_replay_rotated_token() -> None:
+    old = OAuthTokens("expired", "old-refresh", datetime.now(UTC) - timedelta(hours=1))
+
+    class FailingStorage(MemoryStorage):
+        def save(self, tokens: OAuthTokens) -> None:
+            self.events.append("save")
+            raise RuntimeError("storage diagnostic with old-refresh client-secret")
+
+    storage = FailingStorage(old)
+    http_calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        return httpx.Response(
+            200,
+            json={"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600},
+        )
+
+    auth = WhoopAuth(
+        "id",
+        "client-secret",
+        storage,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(OAuthRefreshPersistenceError) as caught:
+        auth.get_valid_token()
+
+    assert caught.value.category == "refresh_persistence_failed"
+    assert "old-refresh" not in str(caught.value)
+    assert "client-secret" not in str(caught.value)
+    assert storage.tokens is old
+    assert auth.get_valid_token() == "new-access"
+    assert http_calls == 1
+    auth.close()
+
+
+def test_refresh_invalid_grant_is_safely_categorized() -> None:
+    old = OAuthTokens("expired", "refresh-secret", datetime.now(UTC) - timedelta(hours=1))
+    storage = MemoryStorage(old)
+    http = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                400,
+                json={
+                    "error": "invalid_grant",
+                    "error_description": "untrusted refresh-secret client-secret",
+                },
+            )
+        )
+    )
+    auth = WhoopAuth("id", "client-secret", storage, http_client=http)
+
+    with pytest.raises(OAuthRefreshRejectedError) as caught:
+        auth.get_valid_token()
+
+    assert caught.value.category == "refresh_invalid_grant"
+    assert caught.value.oauth_error == "invalid_grant"
+    assert "refresh-secret" not in str(caught.value)
+    assert "client-secret" not in str(caught.value)
+    assert storage.tokens is old
+    auth.close()
+
+
+def test_refresh_ignores_untrusted_oauth_error_identifiers() -> None:
+    old = OAuthTokens("expired", "refresh-secret", datetime.now(UTC) - timedelta(hours=1))
+    storage = MemoryStorage(old)
+    http = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(400, json={"error": "secret-token"})
+        )
+    )
+    auth = WhoopAuth("id", "client-secret", storage, http_client=http)
+
+    with pytest.raises(OAuthRefreshRejectedError) as caught:
+        auth.get_valid_token()
+
+    assert caught.value.category == "refresh_rejected"
+    assert caught.value.oauth_error is None
+    assert "secret-token" not in str(caught.value)
+    assert storage.tokens is old
+    auth.close()
+
+
 def test_refresh_response_without_rotated_refresh_token_is_rejected() -> None:
     old = OAuthTokens("expired", "refresh-secret", datetime.now(UTC) - timedelta(hours=1))
     storage = MemoryStorage(old)
@@ -77,7 +197,7 @@ def test_refresh_response_without_rotated_refresh_token_is_rejected() -> None:
         )
     )
     auth = WhoopAuth("id", "client-secret", storage, http_client=http)
-    with pytest.raises(ValueError, match="refresh token"):
+    with pytest.raises(OAuthRefreshOutcomeUnknownError):
         auth.get_valid_token()
     assert storage.tokens is old
     auth.close()

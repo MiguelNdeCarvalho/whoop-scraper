@@ -1,4 +1,5 @@
 import argparse
+import logging
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -6,7 +7,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from whoop_scraper import cmd_auth, cmd_scrape
-from whoop_scraper.auth import OAuthTokens
+from whoop_scraper.auth import OAuthRefreshRejectedError, OAuthTokens
 from whoop_scraper.db.schema import get_schema_sql
 from whoop_scraper.db.sync_runs import (
     SyncRunAlreadyFinalizedError,
@@ -102,6 +103,32 @@ def test_cli_partial_returns_nonzero(monkeypatch, capsys) -> None:
     output = capsys.readouterr().out
     assert "FAILED" in output
     assert "secret-token" not in output
+
+
+def test_auth_refresh_logs_only_safe_actionable_category(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Auth:
+        def refresh_tokens(self) -> OAuthTokens:
+            raise OAuthRefreshRejectedError("invalid_grant")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("whoop_scraper.WhoopAuth", Auth)
+    monkeypatch.setattr(
+        "whoop_scraper.get_settings",
+        lambda: argparse.Namespace(client_id="id", client_secret="secret"),
+    )
+    args = argparse.Namespace(status=False, refresh=True, port=8080)
+    with caplog.at_level(logging.ERROR):
+        assert cmd_auth(args) == 1
+
+    output = caplog.text
+    assert "refresh_invalid_grant" in output
+    assert "whoop-scraper auth" in output
+    assert "refresh-secret" not in output
+    assert "client-secret" not in output
 
 
 def test_auth_status_never_prints_token(monkeypatch, capsys) -> None:
